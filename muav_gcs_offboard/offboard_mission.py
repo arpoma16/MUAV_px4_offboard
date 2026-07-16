@@ -108,8 +108,11 @@ class OffboardControl(Node):
         self.commanded_position = [0.0, 0.0, 0.0]
         self.takeoff_point = [0.0, 0.0, 0.0]
         self.wp = [[5.0, 0.0, -10.0], [5.0, 5.0, -10.0], [0.0, 5.0, -10.0], [0.0, 0.0, -10.0]]
-        self.yaw = [0.0, 0.0, 0.0, 0.0]
+        self.yaw_wp = [0.0, 0.0, 0.0, 0.0]
         self.wp_index = 0
+        self.wp_stay_time = 1.0  # segundos
+        self.wp_arrival_time = None  # timestamp cuando llega al WP
+        self.wp_waiting = False       # True mientras espera en el WP
         self.yaw_mode = YawMode.FACE_PATH
         self.uav_state = UAVState.IDLE
         self.start = False
@@ -132,7 +135,7 @@ class OffboardControl(Node):
         """Handle incoming vehicle command requests."""
         self.get_logger().info(f"Received mission load request")
         self.wp = []
-        self.yaw = []
+        self.yaw_wp = []
         gps_position = [0.0, 0.0, 0.0]  # Default GPS position if not availabl
         gps_position[0] = self.gps_position.latitude_deg
         gps_position[1] = self.gps_position.longitude_deg
@@ -160,17 +163,17 @@ class OffboardControl(Node):
         if hasattr(request.request, 'yaw') and request.request.yaw is not None and len(request.request.yaw.data) > 0:
             for i in range(len(request.request.waypoint)):
                 if i < len(request.request.yaw.data):
-                    self.yaw.append(request.request.yaw.data[i])
+                    self.yaw_wp.append(request.request.yaw.data[i])
                 else:
-                    self.yaw.append(float('nan'))
+                    self.yaw_wp.append(float('nan'))
                     self.get_logger().warn(f"Waypoint {i+1} sin yaw definido, se usará modo de yaw por defecto")
         else:
             # Si no hay datos de yaw, usar NaN para todos
             for i in range(len(request.request.waypoint)):
-                self.yaw.append(float('nan'))
+                self.yaw_wp.append(float('nan'))
 
         for i, waypoint in enumerate(self.wp):
-            yaw_str = f"{fmt_float(self.yaw[i])}" if not math.isnan(self.yaw[i]) else "auto"
+            yaw_str = f"{fmt_float(self.yaw_wp[i])}" if not math.isnan(self.yaw_wp[i]) else "auto"
             self.get_logger().info(f"Waypoint {i+1}: NED({fmt_float(waypoint[0])}, {fmt_float(waypoint[1])}, {fmt_float(waypoint[2])}) Yaw: {yaw_str}")
 
         response.success = True
@@ -288,7 +291,7 @@ class OffboardControl(Node):
         #self.get_logger().info(f"Publishing position setpoints {[x, y, z]}")
     
     def publish_goto_setpoint(self, x: float, y: float, z: float, heading: float=1.57079, vel_xy: float = 5.0, vel_z: float = 2.0) -> None:
-        self.get_logger().info(f"Goto setpoint: pos=[{x:.2f}, {y:.2f}, {z:.2f}] heading={heading:.2f} vel_xy={vel_xy:.2f} vel_z={vel_z:.2f}")
+        # self.get_logger().info(f"Goto setpoint: pos=[{x:.2f}, {y:.2f}, {z:.2f}] heading={heading:.2f} vel_xy={vel_xy:.2f} vel_z={vel_z:.2f}")
         msg = GotoSetpoint()
         msg.position = [float(x), float(y), float(z)]
         msg.heading = heading # (optional) [rad] [-pi,pi] from North
@@ -323,8 +326,8 @@ class OffboardControl(Node):
     def getYaw(self, wp_index):
         """Calculate dynamic yaw based on movement direction."""
         if self.yaw_mode  == YawMode.FACE_PATH:
-                x = self.wp[self.wp_index][0]
-                y = self.wp[self.wp_index][1]
+                x = self.wp[wp_index][0]
+                y = self.wp[wp_index][1]
 
                 dx = x - self.vehicle_local_position.x
                 dy = y - self.vehicle_local_position.y
@@ -334,11 +337,11 @@ class OffboardControl(Node):
                 return dinamic_yaw
         if self.yaw_mode == YawMode.WP_YAW:
             # Verificar que el indice sea valido y que el yaw no sea NaN
-            if 0 <= wp_index < len(self.yaw):
-                yaw_value = self.yaw[wp_index]*(math.pi/180)  # Convertir a radianes
+            if 0 <= wp_index < len(self.yaw_wp):
+                yaw_value = self.yaw_wp[wp_index]*(math.pi/180)  # Convertir a radianes
                 if not math.isnan(yaw_value):
                     my_yaw = yaw_value
-                    self.get_logger().info(f"yaw waypoint {wp_index}: {my_yaw} radianes ({self.yaw[wp_index]} grados)")
+                    self.get_logger().info(f"yaw waypoint {wp_index}: {my_yaw} radianes ({self.yaw_wp[wp_index]} grados)")
                     return yaw_value
                 else:
                     # Si el yaw es NaN, calcular yaw dinamico
@@ -398,13 +401,24 @@ class OffboardControl(Node):
             y = self.wp[self.wp_index][1]
             z = self.wp[self.wp_index][2]
 
-            if math.sqrt((self.vehicle_local_position.x - x)**2 + (self.vehicle_local_position.y - y)**2 + (self.vehicle_local_position.z - z)**2) <= 0.3:
-                self.get_logger().info(f"Reached waypoint {self.wp_index+1} at ({x}, {y}, {z})")
-                if self.wp_index < len(self.wp)-1:
-                    self.wp_index += 1
-                else:
-                    self.wp_index = 0
-                    self.uav_state = UAVState.LANDING
+            dist = math.sqrt((self.vehicle_local_position.x - x)**2 + (self.vehicle_local_position.y - y)**2 + (self.vehicle_local_position.z - z)**2)
+            if dist <= 0.3:
+                now = self.get_clock().now().nanoseconds / 1e9  # segundos
+
+                if not self.wp_waiting:
+                    self.get_logger().info(f"Reached waypoint {self.wp_index+1} at ({x}, {y}, {z}), waiting {self.wp_stay_time}s")
+                    self.wp_arrival_time = now
+                    self.wp_waiting = True
+
+                elif (now - self.wp_arrival_time) >= self.wp_stay_time:
+                    self.wp_waiting = False
+                    if self.wp_index < len(self.wp)-1:
+                        self.wp_index += 1
+                    else:
+                        self.wp_index = 0
+                        self.uav_state = UAVState.LANDING
+            else:
+                self.wp_waiting = False
 
             # Calcular heading dinámico basado en la dirección de movimiento
             yaw = self.getYaw(self.wp_index)
