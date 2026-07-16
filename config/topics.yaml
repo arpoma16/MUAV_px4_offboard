@@ -1,0 +1,20 @@
+ros__parameters:
+    topics_to_filter:
+      - source: "/fmu/out/vehicle_global_position"
+        target: "vehicle_global_position_slow"
+        hz: 2.0
+      - source: "/fmu/out/vehicle_local_position"
+        target: "vehicle_local_position_slow"
+        hz: 2.0
+      - source: "/fmu/out/battery_status"
+        target: "battery_status_slow"
+        hz: 2.0
+      - source: "/fmu/out/vehicle_status"
+        target: "vehicle_status_slow"
+        hz: 2.0
+      - source: "/fmu/out/vehicle_command_ack"
+        target: "vehicle_command_ack_slow"
+        hz: 2.0
+      - source: "/camera/image/compressed"
+        target: "camera_image_compressed_slow"
+        hz: 2.0
