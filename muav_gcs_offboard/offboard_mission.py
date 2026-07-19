@@ -38,6 +38,13 @@ class YawMode(Enum):
 # at mission-load time instead of silently flying the vehicle into the ground.
 MAX_WP_ALTITUDE_AGL = 120.0   # highest allowed climb above home (down <= -MAX_WP_ALTITUDE_AGL is rejected)
 MIN_WP_ALTITUDE_AGL = 0.5     # tolerance below home level (down > MIN_WP_ALTITUDE_AGL is rejected)
+STATUS_LOG_PERIOD_SEC = 1.0
+
+# Reverse-lookup tables built from VehicleStatus's own constants, so a nav_state
+# or failure bit prints as a readable name instead of a bare integer.
+NAV_STATE_NAMES = {v: k for k, v in vars(VehicleStatus).items() if k.startswith('NAVIGATION_STATE_')}
+DISARM_REASON_NAMES = {v: k for k, v in vars(VehicleStatus).items() if k.startswith('ARM_DISARM_REASON_')}
+FAILURE_FLAG_NAMES = {v: k for k, v in vars(VehicleStatus).items() if k.startswith('FAILURE_') and k != 'FAILURE_NONE'}
 
 
 class OffboardControl(Node):
@@ -122,6 +129,7 @@ class OffboardControl(Node):
         self.wp_waiting = False       # True mientras espera en el WP
         self.yaw_mode = YawMode.FACE_PATH
         self.uav_state = UAVState.IDLE
+        self.status_initialized = False
         self.start = False
 
 
@@ -225,7 +233,24 @@ class OffboardControl(Node):
 
     def vehicle_status_callback(self, vehicle_status):
         """Callback function for vehicle_status topic subscriber."""
+        prev = self.vehicle_status
+        if self.status_initialized and (vehicle_status.nav_state != prev.nav_state or vehicle_status.arming_state != prev.arming_state):
+            self.log_vehicle_status_transition(prev, vehicle_status)
         self.vehicle_status = vehicle_status
+        self.status_initialized = True
+
+    def log_vehicle_status_transition(self, prev, curr):
+        """Log why nav_state/arming_state changed, e.g. why the vehicle left OFFBOARD."""
+        prev_nav = NAV_STATE_NAMES.get(prev.nav_state, prev.nav_state)
+        curr_nav = NAV_STATE_NAMES.get(curr.nav_state, curr.nav_state)
+        active_failures = [name for val, name in FAILURE_FLAG_NAMES.items() if curr.failure_detector_status & val]
+        disarm_reason = DISARM_REASON_NAMES.get(curr.latest_disarming_reason, curr.latest_disarming_reason)
+        self.get_logger().warn(
+            f"Vehicle status change: nav_state {prev_nav} -> {curr_nav}, arming_state {prev.arming_state} -> {curr.arming_state} | "
+            f"failsafe={curr.failsafe} failsafe_defer_state={curr.failsafe_defer_state} "
+            f"pre_flight_checks_pass={curr.pre_flight_checks_pass} gcs_connection_lost={curr.gcs_connection_lost} "
+            f"failures={active_failures if active_failures else 'none'} latest_disarming_reason={disarm_reason}"
+        )
 
     def vehicle_cmdResponse_callback(self, vehicle_cmdResponse):
         """Callback function for vehicle_command_ack topic subscriber."""
@@ -412,6 +437,13 @@ class OffboardControl(Node):
             if self.offboard_setpoint_counter < 90:
                 self.offboard_setpoint_counter += 1
 
+            self.get_logger().info(
+                f"TAKEOFF status: z={fmt_float(self.vehicle_local_position.z)} "
+                f"nav_state={self.vehicle_status.nav_state} arming_state={self.vehicle_status.arming_state} "
+                f"counter={self.offboard_setpoint_counter}",
+                throttle_duration_sec=STATUS_LOG_PERIOD_SEC
+            )
+
         if self.uav_state == UAVState.FLYING:
 
             x = self.wp[self.wp_index][0]
@@ -419,6 +451,14 @@ class OffboardControl(Node):
             z = self.wp[self.wp_index][2]
 
             dist = math.sqrt((self.vehicle_local_position.x - x)**2 + (self.vehicle_local_position.y - y)**2 + (self.vehicle_local_position.z - z)**2)
+
+            self.get_logger().info(
+                f"FLYING status: wp={self.wp_index+1}/{len(self.wp)} target=({fmt_float(x)}, {fmt_float(y)}, {fmt_float(z)}) "
+                f"current=({fmt_float(self.vehicle_local_position.x)}, {fmt_float(self.vehicle_local_position.y)}, {fmt_float(self.vehicle_local_position.z)}) "
+                f"dist={fmt_float(dist)} nav_state={self.vehicle_status.nav_state}",
+                throttle_duration_sec=STATUS_LOG_PERIOD_SEC
+            )
+
             if dist <= 0.3:
                 now = self.get_clock().now().nanoseconds / 1e9  # segundos
 
@@ -450,7 +490,8 @@ class OffboardControl(Node):
                         self.vehicle_local_position.x,
                         self.vehicle_local_position.y,
                         self.vehicle_local_position.z
-                    )
+                    ),
+                    throttle_duration_sec=STATUS_LOG_PERIOD_SEC
                 )
                 self.publish_goto_setpoint(0.0, 0.0, self.takeoff_height)
             else:
@@ -458,8 +499,8 @@ class OffboardControl(Node):
                 self.land()
                 self.uav_state = UAVState.IDLE
                 self.offboard_setpoint_counter = 0
-                exit(0)
-                
+                self.start = False
+
 
         if self.vehicle_status.nav_state != VehicleStatus.NAVIGATION_STATE_OFFBOARD and self.uav_state == UAVState.FLYING:
             self.uav_state = UAVState.EMERGENCY
