@@ -31,8 +31,15 @@ class YawMode(Enum):
     FACE_PATH = 1
     FREE_YAW = 2
     WP_YAW = 3
-    
-    
+
+# Sanity bounds for a waypoint's NED down component (meters, positive = below home).
+# A waypoint outside this range is almost certainly a bad altitude reference
+# (e.g. AGL/MSL mismatch) rather than a real flight target, so it gets rejected
+# at mission-load time instead of silently flying the vehicle into the ground.
+MAX_WP_ALTITUDE_AGL = 120.0   # highest allowed climb above home (down <= -MAX_WP_ALTITUDE_AGL is rejected)
+MIN_WP_ALTITUDE_AGL = 0.5     # tolerance below home level (down > MIN_WP_ALTITUDE_AGL is rejected)
+
+
 class OffboardControl(Node):
     """Node for controlling a vehicle in offboard mode."""
 
@@ -157,6 +164,16 @@ class OffboardControl(Node):
         for i, wp in enumerate(request.request.waypoint):
             ned = gps_to_ned(wp.latitude, wp.longitude, wp.altitude,
                               gps_position[0], gps_position[1], gps_position[2])
+            down = ned[2]
+            if down > MIN_WP_ALTITUDE_AGL or down < -MAX_WP_ALTITUDE_AGL:
+                self.get_logger().error(
+                    f"Waypoint {i+1} rechazado: altitud AGL={fmt_float(wp.altitude)}m produce NED down={fmt_float(down)}m, "
+                    f"fuera de rango seguro [-{MAX_WP_ALTITUDE_AGL}, {MIN_WP_ALTITUDE_AGL}]. Misión descartada."
+                )
+                self.wp = []
+                self.yaw_wp = []
+                response.success = False
+                return response
             self.wp.append(ned)
 
         # Procesar valores de yaw del Float64MultiArray
