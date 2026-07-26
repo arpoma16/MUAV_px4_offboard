@@ -70,6 +70,21 @@ def generate_launch_description():
     takeoff_height_arg = DeclareLaunchArgument(
         'takeoff_height', default_value='5.0',
         description='Altitude in meters to climb to before starting the vision-guided descent')
+    takeoff_offset_x_arg = DeclareLaunchArgument(
+        'takeoff_offset_x', default_value='1.0',
+        description='NED north offset (m) from the arm point applied to the takeoff target, to test off-center descents')
+    takeoff_offset_y_arg = DeclareLaunchArgument(
+        'takeoff_offset_y', default_value='1.0',
+        description='NED east offset (m) from the arm point applied to the takeoff target, to test off-center descents')
+    takeoff_yaw_arg = DeclareLaunchArgument(
+        'takeoff_yaw', default_value='0.5',
+        description='Yaw (rad) held during takeoff and descent')
+    yaw_kp_arg = DeclareLaunchArgument(
+        'yaw_kp', default_value='1.0',
+        description='Proportional gain from yaw error (rad) to yaw rate command (rad/s) during DESCENDING')
+    max_yaw_rate_arg = DeclareLaunchArgument(
+        'max_yaw_rate', default_value='0.5',
+        description='Clamp in rad/s for the yaw rate command during DESCENDING')
     descent_speed_arg = DeclareLaunchArgument(
         'descent_speed', default_value='0.1',
         description='Constant downward speed in m/s while centering on the marker')
@@ -133,6 +148,11 @@ def generate_launch_description():
             'namespace': namespace,
             'MAV_SYS_ID': LaunchConfiguration('MAV_SYS_ID'),
             'takeoff_height': LaunchConfiguration('takeoff_height'),
+            'takeoff_offset_x': LaunchConfiguration('takeoff_offset_x'),
+            'takeoff_offset_y': LaunchConfiguration('takeoff_offset_y'),
+            'takeoff_yaw': LaunchConfiguration('takeoff_yaw'),
+            'yaw_kp': LaunchConfiguration('yaw_kp'),
+            'max_yaw_rate': LaunchConfiguration('max_yaw_rate'),
             'descent_speed': LaunchConfiguration('descent_speed'),
             'max_horizontal_speed': LaunchConfiguration('max_horizontal_speed'),
             'xy_kp': LaunchConfiguration('xy_kp'),
@@ -158,6 +178,11 @@ def generate_launch_description():
         measurement_noise_pos_arg,
         orientation_alpha_arg,
         takeoff_height_arg,
+        takeoff_offset_x_arg,
+        takeoff_offset_y_arg,
+        takeoff_yaw_arg,
+        yaw_kp_arg,
+        max_yaw_rate_arg,
         descent_speed_arg,
         max_horizontal_speed_arg,
         xy_kp_arg,

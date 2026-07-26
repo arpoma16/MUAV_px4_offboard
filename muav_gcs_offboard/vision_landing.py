@@ -2,13 +2,15 @@
 """
 @Description: Autonomous vision-based landing. Assumes the vehicle starts sitting on
     top of the ArUco marker. On start it arms, engages OFFBOARD, climbs to a
-    launch-configured altitude, then descends under velocity control while
-    aruco_pose_estimator's filtered marker pose (in the downward-facing camera
-    frame) is used to null out horizontal error, keeping the marker centered
-    under the vehicle. Final touchdown is handed off to VEHICLE_CMD_NAV_LAND
-    once low and centered enough. If the marker is lost, the vehicle hovers in
-    place (zero horizontal velocity, holds altitude) and waits for it to
-    reappear instead of guessing.
+    launch-configured altitude (optionally offset horizontally/in yaw via
+    takeoff_offset_x/y/takeoff_yaw, to verify the descent actually corrects instead of
+    starting already centered), then descends under velocity control while
+    aruco_pose_estimator's filtered marker pose (in the downward-facing camera frame) is
+    used to null out horizontal position error and heading error against the marker's own
+    orientation, keeping the vehicle centered over and aligned with the marker. Final
+    touchdown is handed off to VEHICLE_CMD_NAV_LAND once low and centered enough. If the
+    marker is lost, the vehicle hovers in place (zero horizontal velocity, holds altitude
+    and heading) and waits for it to reappear instead of guessing.
 @Input Topics: <ns>/fmu/out/vehicle_local_position, <ns>/fmu/out/vehicle_status,
     <ns>/fmu/out/vehicle_command_ack, <ns>/aruco_estimated/pose (geometry_msgs/PoseStamped),
     <ns>/aruco_estimated/detected (std_msgs/Bool)
@@ -63,6 +65,11 @@ class VisionLanding(Node):
         self.declare_parameter('namespace', 'px4_3')
         self.declare_parameter('MAV_SYS_ID', 1)
         self.declare_parameter('takeoff_height', 5.0)          # [m] climb before starting the vision descent
+        self.declare_parameter('takeoff_offset_x', 1.0)         # [m] NED north offset applied to the takeoff point (test asymmetry)
+        self.declare_parameter('takeoff_offset_y', 1.0)         # [m] NED east offset applied to the takeoff point (test asymmetry)
+        self.declare_parameter('takeoff_yaw', 0.0)              # [rad] yaw setpoint at the takeoff point, to test recovering from a heading offset
+        self.declare_parameter('yaw_kp', 1.0)                    # proportional gain, marker yaw error [rad] -> yawspeed [rad/s]
+        self.declare_parameter('max_yaw_rate', 0.5)              # [rad/s] clamp for the yaw rate command in DESCENDING
         self.declare_parameter('descent_speed', 0.5)            # [m/s] constant downward speed while centering
         self.declare_parameter('max_horizontal_speed', 1.0)     # [m/s] clamp for the centering velocity command
         self.declare_parameter('xy_kp', 0.8)                    # proportional gain, marker horizontal error -> velocity
@@ -76,6 +83,11 @@ class VisionLanding(Node):
         self.drone_id = int(self.get_parameter('MAV_SYS_ID').value)
 
         self.takeoff_height = float(self.get_parameter('takeoff_height').value)
+        self.takeoff_offset_x = float(self.get_parameter('takeoff_offset_x').value)
+        self.takeoff_offset_y = float(self.get_parameter('takeoff_offset_y').value)
+        self.takeoff_yaw = float(self.get_parameter('takeoff_yaw').value)
+        self.yaw_kp = float(self.get_parameter('yaw_kp').value)
+        self.max_yaw_rate = abs(float(self.get_parameter('max_yaw_rate').value))
         self.descent_speed = abs(float(self.get_parameter('descent_speed').value))
         self.max_horizontal_speed = float(self.get_parameter('max_horizontal_speed').value)
         self.xy_kp = float(self.get_parameter('xy_kp').value)
@@ -131,11 +143,14 @@ class VisionLanding(Node):
         self.status_initialized = False
 
         self.offboard_setpoint_counter = 0
+        self.home_x = 0.0  # NED north at arm time
+        self.home_y = 0.0  # NED east at arm time
         self.home_z = 0.0  # NED down at arm time, i.e. ground level
 
         self.marker_detected = False
         self.marker_error_body_x = 0.0  # body-forward error [m]
         self.marker_error_body_y = 0.0  # body-right error [m]
+        self.marker_yaw_error = 0.0     # vehicle-to-marker heading error [rad]
         self.last_marker_time = None
 
         self.timer = self.create_timer(0.1, self.timer_callback)
@@ -171,12 +186,23 @@ class VisionLanding(Node):
             body_right   =  x_cam
         `camera_roll_offset` is kept as a parameter in case the physical mount needs a
         different fixed rotation than this default.
+
+        The marker's own yaw (rotation about the camera's optical/boresight axis) is the
+        vehicle-to-marker heading error directly: since the camera is rigidly mounted to
+        the body, no heading-frame conversion is needed -- driving this angle to zero
+        aligns the vehicle's heading with the marker's.
         """
         cam_x = msg.pose.position.x
         cam_y = msg.pose.position.y
 
         self.marker_error_body_x = -cam_y
         self.marker_error_body_y = cam_x
+
+        o = msg.pose.orientation
+        self.marker_yaw_error = math.atan2(
+            2.0 * (o.w * o.z + o.x * o.y),
+            1.0 - 2.0 * (o.y * o.y + o.z * o.z))
+
         self.last_marker_time = self.get_clock().now()
 
     # ------------------------------------------------------------------
@@ -212,21 +238,35 @@ class VisionLanding(Node):
         msg.timestamp = int(self.get_clock().now().nanoseconds / 1000)
         self.vehicle_command_publisher.publish(msg)
 
-    def publish_offboard_control_heartbeat_signal(self):
+    def publish_offboard_control_heartbeat_signal(self, use_position: bool = False):
         msg = OffboardControlMode()
-        msg.position = False
-        msg.velocity = True
+        msg.position = use_position
+        msg.velocity = not use_position
         msg.acceleration = False
         msg.attitude = False
         msg.body_rate = False
         msg.timestamp = int(self.get_clock().now().nanoseconds / 1000)
         self.offboard_control_mode_publisher.publish(msg)
 
-    def publish_velocity_setpoint(self, vx: float, vy: float, vz: float, yaw: float = float('nan')) -> None:
-        """Publish a NED velocity setpoint (vx=north, vy=east, vz=down)."""
+    def publish_velocity_setpoint(self, vx: float, vy: float, vz: float, yawspeed: float = 0.0) -> None:
+        """Publish a NED velocity setpoint (vx=north, vy=east, vz=down).
+
+        The position controller's `yaw` field only takes effect under position control;
+        under velocity control PX4 needs `yawspeed` (rad/s) instead, so `yaw` is left NaN here.
+        """
         msg = TrajectorySetpoint()
         msg.position = [float('nan'), float('nan'), float('nan')]
         msg.velocity = [float(vx), float(vy), float(vz)]
+        msg.yaw = float('nan')
+        msg.yawspeed = float(yawspeed)
+        msg.timestamp = int(self.get_clock().now().nanoseconds / 1000)
+        self.trajectory_setpoint_publisher.publish(msg)
+
+    def publish_position_setpoint(self, x: float, y: float, z: float, yaw: float = float('nan')) -> None:
+        """Publish a NED position setpoint (x=north, y=east, z=down)."""
+        msg = TrajectorySetpoint()
+        msg.position = [float(x), float(y), float(z)]
+        msg.velocity = [float('nan'), float('nan'), float('nan')]
         msg.yaw = yaw
         msg.timestamp = int(self.get_clock().now().nanoseconds / 1000)
         self.trajectory_setpoint_publisher.publish(msg)
@@ -242,6 +282,11 @@ class VisionLanding(Node):
         vy_ned = vx_body * sin_yaw + vy_body * cos_yaw
         return vx_ned, vy_ned
 
+    def yaw_rate_from_error(self, yaw_error: float) -> float:
+        """P controller: heading error (rad) -> yawspeed (rad/s) command for velocity control."""
+        rate = self.yaw_kp * yaw_error
+        return max(-self.max_yaw_rate, min(self.max_yaw_rate, rate))
+
     def marker_is_fresh(self) -> bool:
         if not self.marker_detected or self.last_marker_time is None:
             return False
@@ -252,12 +297,15 @@ class VisionLanding(Node):
     # Main loop
     # ------------------------------------------------------------------
     def timer_callback(self) -> None:
-        self.publish_offboard_control_heartbeat_signal()
+        self.publish_offboard_control_heartbeat_signal(
+            use_position=(self.state in (LandingState.IDLE, LandingState.TAKEOFF)))
 
         if self.state == LandingState.IDLE:
+            self.home_x = self.vehicle_local_position.x
+            self.home_y = self.vehicle_local_position.y
             self.home_z = self.vehicle_local_position.z
             self.offboard_setpoint_counter += 1
-            self.publish_velocity_setpoint(0.0, 0.0, 0.0)
+            self.publish_position_setpoint(self.home_x, self.home_y, self.home_z)
 
             if self.offboard_setpoint_counter == 10:
                 self.engage_offboard_mode()
@@ -273,16 +321,32 @@ class VisionLanding(Node):
                         'Waiting for OFFBOARD + armed...', throttle_duration_sec=STATUS_LOG_PERIOD_SEC)
 
         elif self.state == LandingState.TAKEOFF:
+            # Deliberately offsets the takeoff point horizontally (takeoff_offset_x/y, in NED
+            # north/east from the arm point) instead of climbing straight up, so the descent
+            # starts off-center and the marker-centering control in DESCENDING has something
+            # real to correct -- otherwise a perfectly vertical takeoff would trivially stay
+            # "centered".
+            target_x = self.home_x + self.takeoff_offset_x
+            target_y = self.home_y + self.takeoff_offset_y
             target_z = self.home_z - self.takeoff_height
-            self.publish_velocity_setpoint(0.0, 0.0, -self.descent_speed if self.vehicle_local_position.z > target_z else 0.0)
+
+            self.publish_position_setpoint(target_x, target_y, target_z, yaw=self.takeoff_yaw)
+
+            dist = math.sqrt(
+                (self.vehicle_local_position.x - target_x) ** 2
+                + (self.vehicle_local_position.y - target_y) ** 2
+                + (self.vehicle_local_position.z - target_z) ** 2
+            )
 
             self.get_logger().info(
-                f'TAKEOFF z={fmt_float(self.vehicle_local_position.z)} target={fmt_float(target_z)}',
+                f'TAKEOFF pos=({fmt_float(self.vehicle_local_position.x)}, {fmt_float(self.vehicle_local_position.y)}, '
+                f'{fmt_float(self.vehicle_local_position.z)}) target=({fmt_float(target_x)}, {fmt_float(target_y)}, '
+                f'{fmt_float(target_z)}) dist={fmt_float(dist)}',
                 throttle_duration_sec=STATUS_LOG_PERIOD_SEC
             )
 
-            if self.vehicle_local_position.z <= target_z + 0.3:
-                self.get_logger().info('Takeoff height reached, starting vision descent')
+            if dist <= 0.3:
+                self.get_logger().info('Takeoff point reached, starting vision descent')
                 self.state = LandingState.DESCENDING
 
         elif self.state == LandingState.DESCENDING:
@@ -341,11 +405,13 @@ class VisionLanding(Node):
             return
 
         vz = self.descent_speed
-        self.publish_velocity_setpoint(vx_ned, vy_ned, vz)
+        yawspeed = self.yaw_rate_from_error(self.marker_yaw_error)
+        self.publish_velocity_setpoint(vx_ned, vy_ned, vz, yawspeed=yawspeed)
 
         self.get_logger().info(
             f'DESCENDING agl={fmt_float(agl)} err_body=({fmt_float(err_x)}, {fmt_float(err_y)}) '
-            f'vel_ned=({fmt_float(vx_ned)}, {fmt_float(vy_ned)}, {fmt_float(vz)})',
+            f'yaw_err={fmt_float(self.marker_yaw_error)} '
+            f'vel_ned=({fmt_float(vx_ned)}, {fmt_float(vy_ned)}, {fmt_float(vz)}) yawspeed={fmt_float(yawspeed)}',
             throttle_duration_sec=STATUS_LOG_PERIOD_SEC
         )
 
