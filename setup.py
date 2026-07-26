@@ -28,6 +28,7 @@ setup(
             'video_stream_compress = muav_gcs_offboard.video_stream_compress:main',
             'image_republish_compress = muav_gcs_offboard.image_republish_compress:main',
             'aruco_detector = muav_gcs_offboard.aruco_detector:main',
+            'aruco_pose_estimator = muav_gcs_offboard.aruco_pose_estimator:main',
         ],
     },
     scripts=[]
