@@ -22,6 +22,7 @@ from px4_msgs.msg import (
     VehicleGlobalPosition,
     VehicleStatus,
     SensorGps,
+    BatteryStatus,
 )
 from std_srvs.srv import SetBool
 from muav_gcs_interfaces.srv import LoadMission, GCSCommand
@@ -97,6 +98,14 @@ class UAVMock(Node):
         self.vel_idle = float(self.get_parameter('vel_idle').value)
         self.vel_z = float(self.get_parameter('vel_z').value)
 
+        # Descarga de bateria simulada (voltaje nominal LiPo 6S: 25.2V -> 19.8V)
+        self.declare_parameter('battery_voltage_full', 25.2)
+        self.declare_parameter('battery_voltage_empty', 19.8)
+        self.declare_parameter('battery_discharge_rate', 0.0005)  # /s en estado FLYING
+        self.battery_voltage_full = float(self.get_parameter('battery_voltage_full').value)
+        self.battery_voltage_empty = float(self.get_parameter('battery_voltage_empty').value)
+        self.battery_discharge_rate = float(self.get_parameter('battery_discharge_rate').value)
+
         # Carpeta simulada de medios del UAV (equivalente a UAV_MEDIA_PATH).
         # 'mission' (origen) es compartida entre todos los UAV mock; el
         # destino de cada descarga se separa por namespace/sys_id mas abajo.
@@ -127,6 +136,8 @@ class UAVMock(Node):
             VehicleStatus, f'{self.ns}/fmu/out/vehicle_status', qos_profile)
         self.gps_pub = self.create_publisher(
             SensorGps, f'{self.ns}/fmu/out/vehicle_gps_position', qos_profile)
+        self.battery_pub = self.create_publisher(
+            BatteryStatus, f'{self.ns}/fmu/out/battery_status', qos_profile)
 
         # Servicios: mismos nombres/tipos que offboard_mission
         self.srv_load = self.create_service(
@@ -160,6 +171,8 @@ class UAVMock(Node):
         self.armed = False
         self.mission_loaded = False
         self.start = False
+
+        self.battery_remaining = 1.0   # 1.0 (llena) .. 0.0 (vacia)
 
         self.dt = 0.05  # 20 Hz
         self.timer = self.create_timer(self.dt, self.step)
@@ -397,6 +410,11 @@ class UAVMock(Node):
                 self.start = False
                 self.notify_mission_finished()
 
+        if self.armed:
+            self.battery_remaining = max(
+                0.0, self.battery_remaining - self.battery_discharge_rate * self.dt
+            )
+
         self.publish_telemetry()
 
     # ---- Publicacion de telemetria --------------------------------------
@@ -460,6 +478,32 @@ class UAVMock(Node):
         gps.vel_ned_valid = True
         gps.heading = float(self.heading)
         self.gps_pub.publish(gps)
+
+        # --- BatteryStatus ---
+        voltage = self.battery_voltage_empty + self.battery_remaining * (
+            self.battery_voltage_full - self.battery_voltage_empty
+        )
+        bat = BatteryStatus()
+        bat.timestamp = ts
+        bat.connected = True
+        bat.voltage_v = float(voltage)
+        bat.voltage_filtered_v = float(voltage)
+        bat.current_a = 15.0 if self.armed else 0.0
+        bat.current_filtered_a = bat.current_a
+        bat.discharged_mah = float((1.0 - self.battery_remaining) * 10000.0)
+        bat.remaining = float(self.battery_remaining)
+        bat.scale = 1.0
+        bat.time_remaining_s = float(
+            self.battery_remaining / self.battery_discharge_rate
+        ) if self.battery_discharge_rate > 0 else float('nan')
+        bat.temperature = 25.0
+        bat.cell_count = 6
+        bat.warning = (
+            BatteryStatus.BATTERY_WARNING_CRITICAL if self.battery_remaining < 0.1
+            else BatteryStatus.BATTERY_WARNING_LOW if self.battery_remaining < 0.2
+            else BatteryStatus.BATTERY_WARNING_NONE
+        )
+        self.battery_pub.publish(bat)
 
         # --- VehicleStatus ---
         st = VehicleStatus()
