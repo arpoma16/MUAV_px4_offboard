@@ -6,7 +6,8 @@ from launch_ros.actions import Node
 # ROS1 de aerialcore_gui (uavServices.py). El campo 'category' de DJI no
 # aplica en px4_msgs, se omite; el sys_id se deriva del numero de UAV.
 UAVS = [
-    {'ns': 'uav_5', 'sys_id': 5, 'lat': 37.41024770516164, 'lon': -6.036976391450395},
+    {'ns': 'uav_1', 'sys_id': 1, 'lat': 41.68803777954027, 'lon': -8.84789936476065},
+    {'ns': 'uav_2', 'sys_id': 2, 'lat': 41.68688865617263, 'lon': -8.847684469963049},
     {'ns': 'uav_6', 'sys_id': 6, 'lat': 37.41018408795705, 'lon': -6.036974571187756},
     {'ns': 'uav_7', 'sys_id': 7, 'lat': 37.41012047069897, 'lon': -6.036972750925855},
 ]
