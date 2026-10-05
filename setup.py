@@ -2,7 +2,7 @@ import os
 from glob import glob
 from setuptools import find_packages, setup
 
-package_name = 'muav_gcs_offboard'
+package_name = 'muav_px4_offboard'
 
 setup(
     name=package_name,
@@ -23,13 +23,13 @@ setup(
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [
-            'offboard_mission = muav_gcs_offboard.offboard_mission:main',
-            'uav_mock = muav_gcs_offboard.uav_mock:main',
-            'video_stream_compress = muav_gcs_offboard.video_stream_compress:main',
-            'image_republish_compress = muav_gcs_offboard.image_republish_compress:main',
-            'aruco_detector = muav_gcs_offboard.aruco_detector:main',
-            'aruco_pose_estimator = muav_gcs_offboard.aruco_pose_estimator:main',
-            'vision_landing = muav_gcs_offboard.vision_landing:main',
+            'offboard_mission = muav_px4_offboard.offboard_mission:main',
+            'uav_mock = muav_px4_offboard.uav_mock:main',
+            'video_stream_compress = muav_px4_offboard.video_stream_compress:main',
+            'image_republish_compress = muav_px4_offboard.image_republish_compress:main',
+            'aruco_detector = muav_px4_offboard.aruco_detector:main',
+            'aruco_pose_estimator = muav_px4_offboard.aruco_pose_estimator:main',
+            'vision_landing = muav_px4_offboard.vision_landing:main',
         ],
     },
     scripts=[]

@@ -64,7 +64,7 @@ def generate_launch_description():
 
     # Create node
     video_stream_compress_node = Node(
-        package='muav_gcs_offboard',
+        package='muav_px4_offboard',
         executable='video_stream_compress',
         name='video_stream_compress',
         namespace=LaunchConfiguration('namespace'),

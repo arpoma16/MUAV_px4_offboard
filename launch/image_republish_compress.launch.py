@@ -29,7 +29,7 @@ def generate_launch_description():
 
     # Create node
     image_republish_compress_node = Node(
-        package='muav_gcs_offboard',
+        package='muav_px4_offboard',
         executable='image_republish_compress',
         name='image_republish_compress',
         output='screen',

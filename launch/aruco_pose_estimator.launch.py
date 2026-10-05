@@ -52,7 +52,7 @@ def generate_launch_description():
     )
 
     aruco_pose_estimator_node = Node(
-        package='muav_gcs_offboard',
+        package='muav_px4_offboard',
         executable='aruco_pose_estimator',
         namespace=namespace,
         name='aruco_pose_estimator',

@@ -108,7 +108,7 @@ def generate_launch_description():
         description='Fixed camera-optical to body(FRD) rotation offset (radians), for a nadir-mounted camera')
 
     aruco_detector_node = Node(
-        package='muav_gcs_offboard',
+        package='muav_px4_offboard',
         executable='aruco_detector',
         namespace=namespace,
         name='aruco_detector',
@@ -124,7 +124,7 @@ def generate_launch_description():
     )
 
     aruco_pose_estimator_node = Node(
-        package='muav_gcs_offboard',
+        package='muav_px4_offboard',
         executable='aruco_pose_estimator',
         namespace=namespace,
         name='aruco_pose_estimator',
@@ -139,7 +139,7 @@ def generate_launch_description():
     )
 
     vision_landing_node = Node(
-        package='muav_gcs_offboard',
+        package='muav_px4_offboard',
         executable='vision_landing',
         namespace=namespace,
         name='vision_landing',

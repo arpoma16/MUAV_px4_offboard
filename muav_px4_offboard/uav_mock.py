@@ -31,7 +31,7 @@ from muav_gcs_interfaces.action import DownloadFilesByDateRange
 from enum import Enum
 from datetime import datetime, timezone
 from geographiclib.geodesic import Geodesic
-from muav_gcs_offboard.coordinate_transform import gps_to_ned
+from muav_px4_offboard.coordinate_transform import gps_to_ned
 
 # Archivos dummy creados en <media_path>/source si la carpeta esta vacia,
 # para tener algo que "descargar" sin depender de un filesystem externo.

@@ -11,7 +11,7 @@ from std_srvs.srv import Trigger, SetBool
 from px4_msgs.srv import VehicleCommand as VehicleCommandSrv
 from muav_gcs_interfaces.srv import LoadMission
 from enum import Enum
-from muav_gcs_offboard.coordinate_transform import gps_to_ned
+from muav_px4_offboard.coordinate_transform import gps_to_ned
 
 def fmt_float(val):
     """Format a float to 2 decimal places as string."""

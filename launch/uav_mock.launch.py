@@ -27,7 +27,7 @@ def generate_launch_description():
                               description='Carpeta simulada de medios del UAV '
                                           '(carpeta "mission" de origen compartida)'),
         Node(
-            package='muav_gcs_offboard',
+            package='muav_px4_offboard',
             namespace=namespace,
             executable='uav_mock',
             name='uav_mock',

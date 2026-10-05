@@ -58,7 +58,7 @@ def generate_launch_description():
     )
 
     aruco_detector_node = Node(
-        package='muav_gcs_offboard',
+        package='muav_px4_offboard',
         executable='aruco_detector',
         namespace=namespace,
         name='aruco_detector',

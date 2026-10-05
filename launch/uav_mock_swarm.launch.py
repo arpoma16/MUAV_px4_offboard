@@ -39,7 +39,7 @@ def generate_launch_description():
     nodes = []
     for uav in UAVS:
         nodes.append(Node(
-            package='muav_gcs_offboard',
+            package='muav_px4_offboard',
             namespace=uav['ns'],
             executable='uav_mock',
             name='uav_mock',

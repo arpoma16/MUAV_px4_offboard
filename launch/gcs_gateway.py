@@ -9,11 +9,11 @@ import os
 def generate_launch_description():
     # Argumento para el Namespace (por defecto vacío)
     ns_arg = DeclareLaunchArgument('robot_ns', default_value='robot_hmi')
-    config = os.path.join(get_package_share_directory('muav_gcs_offboard'), 'config', 'topics.yaml')
+    config = os.path.join(get_package_share_directory('muav_px4_offboard'), 'config', 'topics.yaml')
 
 
     gateway_node = Node(
-        package='muav_gcs_offboard',
+        package='muav_px4_offboard',
         executable='hmi_gateway_node.py',
         namespace=LaunchConfiguration('robot_ns'),
         parameters=[config],

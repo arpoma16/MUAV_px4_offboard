@@ -26,7 +26,7 @@ def generate_launch_description():
             description='MAVLink system ID'
         ),
         Node(
-            package='muav_gcs_offboard',
+            package='muav_px4_offboard',
             namespace=namespace,
             executable='offboard_mission',
             name='control',
