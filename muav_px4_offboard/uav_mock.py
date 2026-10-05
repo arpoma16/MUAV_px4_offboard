@@ -21,7 +21,8 @@ from px4_msgs.msg import (
     VehicleLocalPosition,
     VehicleGlobalPosition,
     VehicleStatus,
-    SensorGps,
+    VehicleGnss,
+    SensorGnss,
     BatteryStatus,
 )
 from std_srvs.srv import SetBool
@@ -135,7 +136,7 @@ class UAVMock(Node):
         self.status_pub = self.create_publisher(
             VehicleStatus, f'{self.ns}/fmu/out/vehicle_status', qos_profile)
         self.gps_pub = self.create_publisher(
-            SensorGps, f'{self.ns}/fmu/out/vehicle_gps_position', qos_profile)
+            VehicleGnss, f'{self.ns}/fmu/out/vehicle_gnss', qos_profile)
         self.battery_pub = self.create_publisher(
             BatteryStatus, f'{self.ns}/fmu/out/battery_status', qos_profile)
 
@@ -459,25 +460,30 @@ class UAVMock(Node):
         gp.alt_ellipsoid = float(alt_amsl)
         self.global_pos_pub.publish(gp)
 
-        # --- SensorGps (fix 3D valido) ---
-        gps = SensorGps()
-        gps.timestamp = ts
-        gps.timestamp_sample = ts
-        gps.latitude_deg = lat
-        gps.longitude_deg = lon
-        gps.altitude_msl_m = float(alt_amsl)
-        gps.altitude_ellipsoid_m = float(alt_amsl)
-        gps.fix_type = SensorGps.FIX_TYPE_3D
-        gps.satellites_used = 12
-        gps.eph = 0.5
-        gps.epv = 0.8
-        gps.vel_m_s = float(math.hypot(self.vel[0], self.vel[1]))
-        gps.vel_n_m_s = float(self.vel[0])
-        gps.vel_e_m_s = float(self.vel[1])
-        gps.vel_d_m_s = float(self.vel[2])
-        gps.vel_ned_valid = True
-        gps.heading = float(self.heading)
-        self.gps_pub.publish(gps)
+        # --- VehicleGnss (fix 3D valido) ---
+        # Como PX4: el receptor seleccionado va anidado en .receiver. El heading ya no
+        # forma parte de SensorGnss (vive en vehicle_gnss_heading) y no se simula.
+        gnss = VehicleGnss()
+        gnss.timestamp = ts
+        gnss.timestamp_sample = ts
+        gnss.usable = True
+        rx = gnss.receiver
+        rx.timestamp = ts
+        rx.timestamp_sample = ts
+        rx.latitude = lat
+        rx.longitude = lon
+        rx.altitude_msl = float(alt_amsl)
+        rx.altitude_ellipsoid = float(alt_amsl)
+        rx.fix_type = SensorGnss.FIX_TYPE_3D
+        rx.satellites_used = 12
+        rx.eph = 0.5
+        rx.epv = 0.8
+        rx.ground_speed = float(math.hypot(self.vel[0], self.vel[1]))
+        rx.vel_north = float(self.vel[0])
+        rx.vel_east = float(self.vel[1])
+        rx.vel_down = float(self.vel[2])
+        rx.vel_ned_valid = True
+        self.gps_pub.publish(gnss)
 
         # --- BatteryStatus ---
         voltage = self.battery_voltage_empty + self.battery_remaining * (
@@ -487,9 +493,7 @@ class UAVMock(Node):
         bat.timestamp = ts
         bat.connected = True
         bat.voltage_v = float(voltage)
-        bat.voltage_filtered_v = float(voltage)
         bat.current_a = 15.0 if self.armed else 0.0
-        bat.current_filtered_a = bat.current_a
         bat.discharged_mah = float((1.0 - self.battery_remaining) * 10000.0)
         bat.remaining = float(self.battery_remaining)
         bat.scale = 1.0
@@ -499,9 +503,9 @@ class UAVMock(Node):
         bat.temperature = 25.0
         bat.cell_count = 6
         bat.warning = (
-            BatteryStatus.BATTERY_WARNING_CRITICAL if self.battery_remaining < 0.1
-            else BatteryStatus.BATTERY_WARNING_LOW if self.battery_remaining < 0.2
-            else BatteryStatus.BATTERY_WARNING_NONE
+            BatteryStatus.WARNING_CRITICAL if self.battery_remaining < 0.1
+            else BatteryStatus.WARNING_LOW if self.battery_remaining < 0.2
+            else BatteryStatus.WARNING_NONE
         )
         self.battery_pub.publish(bat)
 

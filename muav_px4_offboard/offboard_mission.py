@@ -6,7 +6,7 @@ import math
 import rclpy
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
-from px4_msgs.msg import OffboardControlMode, TrajectorySetpoint, VehicleCommand, VehicleCommandAck,VehicleLocalPosition, VehicleGlobalPosition, VehicleStatus,GotoSetpoint,SensorGps
+from px4_msgs.msg import OffboardControlMode, TrajectorySetpoint, VehicleCommand, VehicleCommandAck,VehicleLocalPosition, VehicleGlobalPosition, VehicleStatus,GotoSetpoint,VehicleGnss,SensorGnss
 from std_srvs.srv import Trigger, SetBool
 from px4_msgs.srv import VehicleCommand as VehicleCommandSrv
 from muav_gcs_interfaces.srv import LoadMission
@@ -95,8 +95,8 @@ class OffboardControl(Node):
             VehicleStatus, f'{self.ns}/fmu/out/vehicle_status', self.vehicle_status_callback, qos_profile)
         self.vehicle_cmdResponse_subscriber = self.create_subscription(
             VehicleCommandAck, f'{self.ns}/fmu/out/vehicle_command_ack', self.vehicle_cmdResponse_callback, qos_profile)
-        self.vehicle_gps_subscriber = self.create_subscription(
-            SensorGps, f'{self.ns}/fmu/out/vehicle_gps_position', self.vehicle_gps_callback, qos_profile)
+        self.vehicle_gnss_subscriber = self.create_subscription(
+            VehicleGnss, f'{self.ns}/fmu/out/vehicle_gnss', self.vehicle_gnss_callback, qos_profile)
         # offboard topics
         self.gcs_logger_subscriber = self.create_subscription(
             TrajectorySetpoint, f'{self.ns}/offboard/in/trajectory_setpoint', self.gcs_position_callback, qos_profile)
@@ -115,7 +115,7 @@ class OffboardControl(Node):
         self.vehicle_local_position = VehicleLocalPosition()
         self.vehicle_global_position = VehicleGlobalPosition()
         self.vehicle_status = VehicleStatus()
-        self.gps_position = SensorGps()
+        self.gps_position = SensorGnss()
         self.takeoff_height = -5.0
         self.default_takeoff_height = -5.0  # Default takeoff height
         self.command_position = [0.0, 0.0, self.takeoff_height]
@@ -152,9 +152,9 @@ class OffboardControl(Node):
         self.wp = []
         self.yaw_wp = []
         gps_position = [0.0, 0.0, 0.0]  # Default GPS position if not availabl
-        gps_position[0] = self.gps_position.latitude_deg
-        gps_position[1] = self.gps_position.longitude_deg
-        gps_position[2] = self.gps_position.altitude_msl_m
+        gps_position[0] = self.gps_position.latitude
+        gps_position[1] = self.gps_position.longitude
+        gps_position[2] = self.gps_position.altitude_msl
 
         # Verificar si yaw_mode está presente y es válido, usar FACE_PATH por defecto
         if hasattr(request.request, 'yaw_mode') and request.request.yaw_mode is not None:
@@ -204,10 +204,10 @@ class OffboardControl(Node):
         response.success = True
         self.get_logger().info("Mission loaded successfully with {} waypoints.".format(len(self.wp)))
         return response
-    def vehicle_gps_callback(self, gps_position):
-        """Callback function for vehicle_gps_position topic subscriber."""
-        self.gps_position = gps_position
-        if gps_position.fix_type < 3:  # 3D fix
+    def vehicle_gnss_callback(self, vehicle_gnss):
+        """Callback function for vehicle_gnss topic subscriber (selected receiver in .receiver)."""
+        self.gps_position = vehicle_gnss.receiver
+        if self.gps_position.fix_type < 3:  # 3D fix
             self.get_logger().warn("No valid GPS fix. Using default takeoff point.")
     def vehicle_cmd_offboard_callback(self, vehicle_command):
         """Callback function for vehicle_command_offboard topic subscriber."""
