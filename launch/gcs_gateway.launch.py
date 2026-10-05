@@ -14,7 +14,7 @@ def generate_launch_description():
 
     gateway_node = Node(
         package='muav_px4_offboard',
-        executable='hmi_gateway_node.py',
+        executable='gcs_gateway',
         namespace=LaunchConfiguration('robot_ns'),
         parameters=[config],
         output='screen'

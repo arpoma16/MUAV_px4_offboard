@@ -12,7 +12,8 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
-        (os.path.join('share', package_name, 'launch'), glob(os.path.join('launch', '*launch.[pxy][yma]*')))
+        (os.path.join('share', package_name, 'launch'), glob(os.path.join('launch', '*launch.[pxy][yma]*'))),
+        (os.path.join('share', package_name, 'config'), glob(os.path.join('config', '*.yaml'))),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -30,6 +31,7 @@ setup(
             'aruco_detector = muav_px4_offboard.aruco_detector:main',
             'aruco_pose_estimator = muav_px4_offboard.aruco_pose_estimator:main',
             'vision_landing = muav_px4_offboard.vision_landing:main',
+            'gcs_gateway = muav_px4_offboard.gcs_gateway:main',
         ],
     },
     scripts=[]
