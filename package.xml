@@ -19,6 +19,7 @@
   <depend>topic_tools</depend>
   <depend>cv_bridge</depend>
   <depend>python3-geographiclib</depend>
+  <depend>py_trees</depend>
 
   <export>
     <build_type>ament_python</build_type>

@@ -1,0 +1,9 @@
+# Evasión de obstáculos de offboard_mission (usa /<ns>/obstacle_info).
+# Todos los valores son opcionales: si falta alguno, el nodo usa el default del código.
+/**:
+  ros__parameters:
+    avoidance_d_safe: 3.0         # [m] empieza a esquivar si el cono frontal ve algo más cerca
+    avoidance_d_clear: 4.0        # [m] retoma el waypoint al superar esta distancia (> d_safe: histéresis)
+    avoidance_d_step: 2.0         # [m] desplazamiento lateral de cada setpoint de esquive
+    avoidance_vel_xy: 1.5         # [m/s] velocidad horizontal máxima mientras esquiva
+    obstacle_info_timeout: 1.0    # [s] sin obstacle_info reciente se asume camino libre

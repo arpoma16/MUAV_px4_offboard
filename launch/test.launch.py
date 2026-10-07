@@ -32,6 +32,7 @@ def generate_launch_description():
             name='control',
             output='screen',
             parameters= [
+                os.path.join(get_package_share_directory('muav_px4_offboard'), 'config', 'avoidance.yaml'),
                 {'MAV_SYS_ID': mav_sys_id},
                 {'namespace': namespace}
             ]

@@ -5,13 +5,17 @@
 import math
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy, qos_profile_sensor_data
 from px4_msgs.msg import OffboardControlMode, TrajectorySetpoint, VehicleCommand, VehicleCommandAck,VehicleLocalPosition, VehicleGlobalPosition, VehicleStatus,GotoSetpoint,VehicleGnss,SensorGnss
 from std_srvs.srv import Trigger, SetBool
 from px4_msgs.srv import VehicleCommand as VehicleCommandSrv
 from muav_gcs_interfaces.srv import LoadMission
+from muav_gcs_interfaces.msg import ObstacleInfo
 from enum import Enum
 from muav_px4_offboard.coordinate_transform import gps_to_ned
+from muav_px4_offboard.avoidance import (
+    AvoidanceParams, AvoidanceState, HORIZONTAL_SIDES, compute_avoidance)
+from muav_px4_offboard.mission_bt import build_flying_tree
 
 def fmt_float(val):
     """Format a float to 2 decimal places as string."""
@@ -63,6 +67,20 @@ class OffboardControl(Node):
         #self.ns = ns
         self.get_logger().info(f"Drone {self.ns} mav sys id {self.drone_id}")
 
+        # Obstacle avoidance parameters (override from config/avoidance.yaml)
+        defaults = AvoidanceParams()
+        self.declare_parameter('avoidance_d_safe', defaults.d_safe)
+        self.declare_parameter('avoidance_d_clear', defaults.d_clear)
+        self.declare_parameter('avoidance_d_step', defaults.d_step)
+        self.declare_parameter('avoidance_vel_xy', 1.5)
+        self.declare_parameter('obstacle_info_timeout', 1.0)
+        self.avoidance_params = AvoidanceParams(
+            d_safe=self.get_parameter('avoidance_d_safe').value,
+            d_clear=self.get_parameter('avoidance_d_clear').value,
+            d_step=self.get_parameter('avoidance_d_step').value,
+        )
+        self.avoidance_vel_xy = self.get_parameter('avoidance_vel_xy').value
+        self.obstacle_info_timeout = self.get_parameter('obstacle_info_timeout').value
 
 
         # Configure QoS profile for publishing and subscribing
@@ -97,6 +115,9 @@ class OffboardControl(Node):
             VehicleCommandAck, f'{self.ns}/fmu/out/vehicle_command_ack', self.vehicle_cmdResponse_callback, qos_profile)
         self.vehicle_gnss_subscriber = self.create_subscription(
             VehicleGnss, f'{self.ns}/fmu/out/vehicle_gnss', self.vehicle_gnss_callback, qos_profile)
+        # ObstacleInfo is published with SensorDataQoS (best effort) by the gz plugin
+        self.obstacle_info_subscriber = self.create_subscription(
+            ObstacleInfo, f'{self.ns}/obstacle_info', self.obstacle_info_callback, qos_profile_sensor_data)
         # offboard topics
         self.gcs_logger_subscriber = self.create_subscription(
             TrajectorySetpoint, f'{self.ns}/offboard/in/trajectory_setpoint', self.gcs_position_callback, qos_profile)
@@ -132,6 +153,17 @@ class OffboardControl(Node):
         self.status_initialized = False
         self.start = False
 
+        # Obstacle avoidance: the FLYING phase is driven by a behavior tree
+        self.obstacle_distances = {}
+        self.obstacle_rx_time = None
+        self.avoidance_state = AvoidanceState()
+        self.avoidance_cmd = None
+        self.fly_target = None  # (x, y, z, yaw) of the current waypoint, set before each tick
+        self.flying_tree = build_flying_tree(
+            obstacle_ahead=self.obstacle_ahead,
+            sidestep=self.sidestep,
+            follow_waypoint=self.follow_waypoint,
+        )
 
         self.timer = self.create_timer(0.1, self.timer_callback)
         self.get_logger().info('Timer for control commands created (100ms).')
@@ -227,6 +259,57 @@ class OffboardControl(Node):
     def vehicle_local_position_callback(self, vehicle_local_position):
         """Callback function for vehicle_local_position topic subscriber."""
         self.vehicle_local_position = vehicle_local_position
+    def obstacle_info_callback(self, msg):
+        """Keep the distance of each horizontal cone (inf when it sees nothing)."""
+        self.obstacle_distances = {
+            side: getattr(msg, side).distance if getattr(msg, side).detected else math.inf
+            for side in HORIZONTAL_SIDES
+        }
+        self.obstacle_rx_time = self.get_clock().now().nanoseconds / 1e9
+
+    def current_obstacle_distances(self):
+        """Latest cone distances, or {} (no obstacles) if none arrived recently, e.g. real drone."""
+        if self.obstacle_rx_time is None:
+            return {}
+        if self.get_clock().now().nanoseconds / 1e9 - self.obstacle_rx_time > self.obstacle_info_timeout:
+            return {}
+        return self.obstacle_distances
+
+    # --- behavior tree leaves (FLYING) ---
+    def obstacle_ahead(self) -> bool:
+        """Condition: compute the avoidance setpoint; True when the way to the waypoint is blocked."""
+        x, y, _, _ = self.fly_target
+        was_engaged = self.avoidance_state.engaged
+        self.avoidance_cmd = compute_avoidance(
+            self.current_obstacle_distances(),
+            (self.vehicle_local_position.x, self.vehicle_local_position.y),
+            (x, y),
+            self.vehicle_local_position.heading,
+            self.avoidance_params,
+            self.avoidance_state,
+        )
+        if self.avoidance_state.engaged != was_engaged:
+            if self.avoidance_state.engaged:
+                side = 'left' if self.avoidance_state.side > 0 else 'right'
+                self.get_logger().warn(f"Obstacle ahead, sidestepping {side}")
+            else:
+                self.get_logger().info("Path clear, resuming waypoint")
+        return self.avoidance_cmd is not None
+
+    def sidestep(self) -> None:
+        """Action: fly the lateral avoidance setpoint (or hold if both sides are closed)."""
+        _, _, z, yaw = self.fly_target
+        cmd = self.avoidance_cmd
+        if cmd.blocked:
+            self.get_logger().warn("Obstacle ahead and both sides blocked, holding position",
+                                   throttle_duration_sec=STATUS_LOG_PERIOD_SEC)
+        self.publish_goto_setpoint(cmd.north, cmd.east, z, heading=yaw, vel_xy=self.avoidance_vel_xy)
+
+    def follow_waypoint(self) -> None:
+        """Action: fly to the current waypoint."""
+        x, y, z, yaw = self.fly_target
+        self.publish_goto_setpoint(x, y, z, heading=yaw)
+
     def vehicle_global_position_callback(self, vehicle_global_position):
         """Callback function for vehicle_global_position topic subscriber."""
         self.vehicle_global_position = vehicle_global_position
@@ -474,13 +557,16 @@ class OffboardControl(Node):
                     else:
                         self.wp_index = 0
                         self.uav_state = UAVState.LANDING
+                        self.avoidance_state = AvoidanceState()
             else:
                 self.wp_waiting = False
 
             # Calcular heading dinámico basado en la dirección de movimiento
             yaw = self.getYaw(self.wp_index)
 
-            self.publish_goto_setpoint(x, y, z, heading=yaw)
+            # El behavior tree decide: esquivar (prioridad) o seguir el waypoint
+            self.fly_target = (x, y, z, yaw)
+            self.flying_tree.tick()
 
         if self.uav_state == UAVState.LANDING:
             if (abs(self.vehicle_local_position.x) > 0.5 or abs(self.vehicle_local_position.y) > 0.5 or self.vehicle_local_position.z > self.takeoff_height + 0.5):
