@@ -17,6 +17,7 @@
   <depend>sensor_msgs</depend>
   <depend>std_msgs</depend>
   <depend>topic_tools</depend>
+  <exec_depend>mqtt_client</exec_depend>
   <depend>cv_bridge</depend>
   <depend>python3-geographiclib</depend>
   <depend>py_trees</depend>

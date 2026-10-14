@@ -1,10 +1,10 @@
 import math
 
-from muav_px4_offboard.avoidance import (
-    AvoidanceParams, AvoidanceState, compute_avoidance, sensor_for_body_angle)
+from muav_px4_offboard.core.avoidance import (
+    AvoidanceParams, AvoidanceState, compute_avoidance, limit_speed, sensor_for_body_angle)
 
 INF = math.inf
-PARAMS = AvoidanceParams(d_safe=3.0, d_clear=4.0, d_step=2.0)
+PARAMS = AvoidanceParams(d_safe=3.0, d_clear=4.0, d_step=2.0, a_brake=2.0, d_margin=1.5, v_min=0.5)
 # Vehicle at the origin facing north, waypoint 20 m north.
 POS, TARGET, HEADING = (0.0, 0.0), (20.0, 0.0), 0.0
 
@@ -84,3 +84,44 @@ def test_uses_the_cone_looking_towards_the_travel_direction():
     assert state.engaged
     # Lateral options are front/back; front is free (inf) so it wins -> moves north.
     assert cmd.north == 2.0 and cmd.east == 0.0
+
+
+def speed(distances, pos=POS, target=TARGET, heading=HEADING, v_cruise=5.0):
+    return limit_speed(distances, pos, target, heading, PARAMS, v_cruise)
+
+
+def test_speed_is_cruise_when_nothing_is_ahead():
+    assert speed({'front': INF}) == 5.0
+    assert speed({}) == 5.0
+
+
+def test_speed_is_cruise_when_the_obstacle_is_beyond_the_target():
+    assert speed({'front': 8.0}, target=(5.0, 0.0)) == 5.0
+
+
+def test_speed_lets_the_vehicle_stop_before_the_obstacle():
+    for d in (2.0, 4.0, 6.0, 8.0):
+        v = speed({'front': d})
+        stop_distance = v * v / (2 * PARAMS.a_brake)
+        assert stop_distance <= d - PARAMS.d_margin + 1e-9 or v == PARAMS.v_min
+
+
+def test_speed_decreases_as_the_obstacle_gets_closer():
+    assert speed({'front': 8.0}) > speed({'front': 5.0}) > speed({'front': 3.0})
+
+
+def test_speed_never_drops_below_v_min():
+    assert speed({'front': 1.0}) == PARAMS.v_min
+
+
+def test_speed_uses_the_cone_towards_the_travel_direction():
+    # Facing north, travelling east: only the right cone limits the speed.
+    assert speed({'front': 1.0, 'right': INF}, target=(0.0, 20.0)) == 5.0
+    assert speed({'front': INF, 'right': 3.0}, target=(0.0, 20.0)) < 5.0
+
+
+def test_wall_from_the_crash_log_is_handled():
+    # Log: 4.87 m/s towards a wall; avoidance must start while there is still room to stop.
+    p = AvoidanceParams()  # real defaults (d_safe=6, a_brake=2, d_margin=1.5)
+    v = limit_speed({'front': p.d_safe}, POS, TARGET, HEADING, p, 4.87)
+    assert v * v / (2 * 3.0) <= p.d_safe - p.d_margin  # even with PX4's real 3 m/s^2 limit

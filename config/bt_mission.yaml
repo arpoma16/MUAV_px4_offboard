@@ -1,0 +1,41 @@
+# Parámetros de la misión con behavior tree (offboard_mission_bt + px4_offboard_bridge + perception).
+# Todos son opcionales: si falta alguno, el nodo usa el default del código.
+# 'namespace' y 'MAV_SYS_ID' los pone el launch.
+/**:
+  ros__parameters:
+    # --- px4_offboard_bridge ---------------------------------------------------------------
+    bridge_rate_hz: 20.0        # [Hz] heartbeat + setpoint (PX4 pide >= 2 Hz; el spec pide 10-20)
+    stale_timeout: 1.0          # [s] sin tick del BT, el bridge mantiene la posición actual
+
+    # --- offboard_mission_bt ---------------------------------------------------------------
+    tick_rate_hz: 10.0          # [Hz] frecuencia del behavior tree
+    metrics_timeout: 1.0        # [s] sin métricas de percepción se asume camino libre
+    yaw_mode: 1                 # 0 FIXED, 1 FACE_PATH, 2 FREE, 3 WP_YAW (una misión cargada por GCS lo pisa)
+    # Misión por defecto, NED [n, e, d] en metros (una carga desde el GCS la reemplaza). Cuadrado de 5 m a 10 m:
+    waypoints: [5.0, 0.0, -10.0,  5.0, 5.0, -10.0,  0.0, 5.0, -10.0,  0.0, 0.0, -10.0]
+    acceptance_radius: 0.5      # [m] radio de llegada al waypoint
+    dwell_time: 1.0             # [s] espera en cada waypoint
+    d_seguridad: 1.5            # [m] proximidad crítica -> hover
+    hysteresis: 1.0             # [m] margen extra antes de soltar la evasión
+    cruise_vel_xy: 5.0          # [m/s] tope de velocidad horizontal navegando
+    evasion_vel_lat: 1.5        # [m/s] velocidad lateral al esquivar
+    evasion_vz_kp: 0.8          # [1/s] ganancia de mantenimiento de altura al esquivar
+    evasion_vz_max: 1.0         # [m/s]
+    takeoff_height: 10.0        # [m] altura de despegue (AGL)
+    takeoff_tolerance: 0.5      # [m]
+    landing_height: 5.0         # [m] punto de espera sobre home antes de aterrizar
+    landing_radius: 0.5         # [m]
+    engage_tick: 10             # tick del despegue en el que se pide OFFBOARD
+    arm_tick: 11                # tick del despegue en el que se arma
+
+    # --- perception ------------------------------------------------------------------------
+    source: auto                # auto | lidar | cones
+    t_reaccion: 0.3             # [s]
+    a_max: 2.0                  # [m/s^2] deceleración asumida (debajo de MPC_ACC_HOR de PX4)
+    ground_margin: 0.35         # [m] puntos por debajo de suelo + margen se descartan
+    corridor_band: 0.5          # [m] banda vertical alrededor de la altura del dron
+    corridor_half_width: 1.0    # [m] semiancho del corredor frontal
+    z_ground: 0.0               # [m] cota del suelo en el frame odom (ENU, origen = punto de arranque)
+    cone_half_vfov: 0.1221      # [rad] semiángulo vertical de los conos de ObstacleInfo
+    sensor_timeout: 0.5         # [s] dato de sensor más viejo que esto no se usa
+    publish_rate_hz: 20.0       # [Hz] métricas hacia el BT

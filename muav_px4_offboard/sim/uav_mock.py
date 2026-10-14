@@ -32,7 +32,8 @@ from muav_gcs_interfaces.action import DownloadFilesByDateRange
 from enum import Enum
 from datetime import datetime, timezone
 from geographiclib.geodesic import Geodesic
-from muav_px4_offboard.coordinate_transform import gps_to_ned
+from muav_px4_offboard.core.coordinate_transform import gps_to_ned
+from muav_px4_offboard.core.px4_topics import fmu_out_topic
 
 # Archivos dummy creados en <media_path>/source si la carpeta esta vacia,
 # para tener algo que "descargar" sin depender de un filesystem externo.
@@ -130,11 +131,11 @@ class UAVMock(Node):
 
         # Publishers de telemetria (los /fmu/out que escucha offboard/GCS)
         self.local_pos_pub = self.create_publisher(
-            VehicleLocalPosition, f'{self.ns}/fmu/out/vehicle_local_position', qos_profile)
+            VehicleLocalPosition, fmu_out_topic(self.ns, 'vehicle_local_position', VehicleLocalPosition), qos_profile)
         self.global_pos_pub = self.create_publisher(
             VehicleGlobalPosition, f'{self.ns}/fmu/out/vehicle_global_position', qos_profile)
         self.status_pub = self.create_publisher(
-            VehicleStatus, f'{self.ns}/fmu/out/vehicle_status', qos_profile)
+            VehicleStatus, fmu_out_topic(self.ns, 'vehicle_status', VehicleStatus), qos_profile)
         self.gps_pub = self.create_publisher(
             VehicleGnss, f'{self.ns}/fmu/out/vehicle_gnss', qos_profile)
         self.battery_pub = self.create_publisher(

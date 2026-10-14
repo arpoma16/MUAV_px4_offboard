@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+# Same job as offboard_mission.py (receive a mission from the GCS and fly it in offboard mode), but the
+# whole flow (takeoff -> waypoint cycle with avoidance -> landing, emergency) is a behavior tree.
+#
+# Three decoupled layers in one process:
+#   1. Behavior-tree engine  (this node): ticks the tree, writes targets to the blackboard.
+#   2. Shared blackboard     (MissionBlackboard): thread-safe state container.
+#   3. PX4 offboard bridge   (Px4OffboardBridge): own timer, streams heartbeat + setpoint from the blackboard.
+# Perception runs in its own process (perception_node) and arrives on <ns>/bt/obstacle_metrics.
+#
+# It exposes the same services/topics as offboard_mission.py, so run ONE of the two per vehicle.
+
+import dataclasses
+import math
+import time
+
+import rclpy
+from rclpy.exceptions import ParameterUninitializedException
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.node import Node
+from rclpy.parameter import Parameter
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy, qos_profile_sensor_data
+from std_msgs.msg import Float32MultiArray
+from std_srvs.srv import SetBool
+from px4_msgs.msg import (
+    SensorGnss, VehicleCommand, VehicleCommandAck, VehicleGnss, VehicleLocalPosition, VehicleStatus)
+from muav_gcs_interfaces.srv import LoadMission
+
+from muav_px4_offboard.bt.blackboard import MissionBlackboard
+from muav_px4_offboard.bt.bt_nodes import BTParams
+from muav_px4_offboard.bt.bt_tree import build_mission_tree
+from muav_px4_offboard.core.mission import Mission, MissionError, YawMode, mission_from_request
+from muav_px4_offboard.core.perception import NO_OBSTACLE
+from muav_px4_offboard.bt.px4_offboard_bridge import Px4OffboardBridge
+from muav_px4_offboard.core.px4_topics import fmu_out_topic
+
+NAV_STATE_NAMES = {v: k for k, v in vars(VehicleStatus).items() if k.startswith('NAVIGATION_STATE_')}
+
+
+class OffboardMissionBT(Node):
+    """Behavior-tree engine + ROS I/O (PX4 state in, mission services)."""
+
+    def __init__(self, blackboard: MissionBlackboard, bridge: Px4OffboardBridge) -> None:
+        super().__init__('offboard_mission_bt')
+        self.bb = blackboard
+        self.bridge = bridge
+
+        self.declare_parameter('namespace', '')
+        namespace = self.get_parameter('namespace').value
+        self.ns = f'/{namespace}' if namespace else ''
+        self.declare_parameter('tick_rate_hz', 10.0)
+        self.declare_parameter('metrics_timeout', 1.0)   # s without perception metrics -> assume clear
+        self.metrics_timeout = float(self.get_parameter('metrics_timeout').value)
+        self.declare_parameter('yaw_mode', YawMode.FACE_PATH.value)
+        self.declare_parameter('waypoints', Parameter.Type.DOUBLE_ARRAY)   # flat [n, e, d, n, e, d, ...]
+
+        # Behavior-tree parameters: one ROS parameter per BTParams field
+        values = {}
+        for f in dataclasses.fields(BTParams):
+            self.declare_parameter(f.name, f.default)
+            values[f.name] = self.get_parameter(f.name).value
+        self.params = BTParams(**values)
+
+        self._load_waypoints_parameter()
+
+        qos_profile = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1
+        )
+        self.create_subscription(
+            VehicleLocalPosition, fmu_out_topic(self.ns, 'vehicle_local_position', VehicleLocalPosition),
+            self.on_local_position, qos_profile)
+        self.create_subscription(
+            VehicleStatus, fmu_out_topic(self.ns, 'vehicle_status', VehicleStatus), self.on_status, qos_profile)
+        self.create_subscription(
+            VehicleCommandAck, fmu_out_topic(self.ns, 'vehicle_command_ack', VehicleCommandAck),
+            self.on_command_ack, qos_profile)
+        self.create_subscription(VehicleGnss, f'{self.ns}/fmu/out/vehicle_gnss', self.on_gnss, qos_profile)
+        self.create_subscription(
+            Float32MultiArray, f'{self.ns}/bt/obstacle_metrics', self.on_obstacle_metrics, qos_profile_sensor_data)
+        self.create_subscription(
+            VehicleCommand, f'{self.ns}/offboard/in/vehicle_command', self.on_offboard_vehicle_command, qos_profile)
+        self.ack_publisher = self.create_publisher(
+            VehicleCommandAck, f'{self.ns}/offboard/out/vehicle_command_ack', qos_profile)
+
+        self.create_service(LoadMission, f'{self.ns}/offboard/mission_load', self.handle_load_mission)
+        self.create_service(SetBool, f'{self.ns}/offboard/mission/start_stop', self.handle_start_stop)
+
+        self.gps_position = SensorGnss()
+        self._metrics_rx = None
+        self._last_nav_state = None
+
+        self.tree = build_mission_tree(self.bb, self.bridge, self.params, logger=self.get_logger())
+        rate = float(self.get_parameter('tick_rate_hz').value)
+        self.timer = self.create_timer(1.0 / rate, self.tick)
+        self.get_logger().info(f'Behavior tree ticking at {rate} Hz, {len(self.bb.mission)} waypoints')
+
+    # --- parameters -----------------------------------------------------------------------------
+    def _load_waypoints_parameter(self) -> None:
+        try:
+            flat = self.get_parameter('waypoints').value
+        except ParameterUninitializedException:
+            return   # not given: keep the default mission
+        if flat is None or len(flat) == 0:
+            return
+        if len(flat) % 3 != 0:
+            self.get_logger().error("Parameter 'waypoints' must hold triplets [n, e, d]; using the default mission")
+            return
+        points = [list(flat[i:i + 3]) for i in range(0, len(flat), 3)]
+        try:
+            yaw_mode = YawMode(int(self.get_parameter('yaw_mode').value))
+        except ValueError:
+            yaw_mode = YawMode.FACE_PATH
+        self.bb.mission = Mission(waypoints=points, yaw_mode=yaw_mode)
+
+    # --- behavior tree --------------------------------------------------------------------------
+    def tick(self) -> None:
+        # Stale perception must read as "clear", not as the last obstacle forever
+        if self._metrics_rx is not None and time.monotonic() - self._metrics_rx > self.metrics_timeout:
+            self.bb.set(d_obstaculo_frontal=NO_OBSTACLE, d_lateral_izq=NO_OBSTACLE, d_lateral_der=NO_OBSTACLE)
+        self.bb.set(last_tick=time.monotonic())
+        self.tree.tick()
+
+    # --- PX4 -> blackboard ----------------------------------------------------------------------
+    def on_local_position(self, msg) -> None:
+        self.bb.set(pos_current=[msg.x, msg.y, msg.z], heading_current=msg.heading,
+                    robot_speed=math.sqrt(msg.vx ** 2 + msg.vy ** 2 + msg.vz ** 2))
+
+    def on_status(self, msg) -> None:
+        if self._last_nav_state is not None and msg.nav_state != self._last_nav_state:
+            self.get_logger().warn(
+                f"nav_state {NAV_STATE_NAMES.get(self._last_nav_state, self._last_nav_state)} -> "
+                f"{NAV_STATE_NAMES.get(msg.nav_state, msg.nav_state)} (failsafe={msg.failsafe})")
+        self._last_nav_state = msg.nav_state
+        self.bb.set(offboard_active=(msg.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD),
+                    armed=(msg.arming_state == VehicleStatus.ARMING_STATE_ARMED))
+
+    def on_gnss(self, msg) -> None:
+        self.gps_position = msg.receiver
+
+    def on_command_ack(self, msg) -> None:
+        self.get_logger().info(f'Cmd response: {msg.command} result: {msg.result}')
+        if msg.command in (VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM,
+                           VehicleCommand.VEHICLE_CMD_NAV_TAKEOFF, VehicleCommand.VEHICLE_CMD_NAV_LAND):
+            self.ack_publisher.publish(msg)
+            if msg.result != VehicleCommandAck.VEHICLE_CMD_RESULT_ACCEPTED:
+                self.get_logger().warn(f'Command {msg.command} was not accepted (result {msg.result})')
+
+    def on_obstacle_metrics(self, msg) -> None:
+        if len(msg.data) < 5:
+            return
+        self.bb.set(d_obstaculo_frontal=float(msg.data[0]), d_umbral_activa=float(msg.data[1]),
+                    d_lateral_izq=float(msg.data[2]), d_lateral_der=float(msg.data[3]))
+        self._metrics_rx = time.monotonic()
+
+    def on_offboard_vehicle_command(self, msg) -> None:
+        """Forward GCS vehicle commands to PX4 (same pass-through as offboard_mission.py)."""
+        self.bridge.publish_vehicle_command(
+            msg.command, **{f'param{i}': getattr(msg, f'param{i}') for i in range(1, 8)})
+
+    # --- services -------------------------------------------------------------------------------
+    def handle_start_stop(self, request, response):
+        if request.data and not self.bb.get('mission_valid'):
+            self.get_logger().error('Cannot start: the last mission load was rejected. Load a valid mission first.')
+            response.success = False
+            return response
+        if request.data:
+            self.get_logger().info('Starting offboard mission.')
+            self.bb.set(start_requested=True)
+        else:
+            self.get_logger().info('Stopping offboard mission.')
+            # Also clears a latched emergency so a new start is possible
+            self.bb.set(start_requested=False, emergency=False)
+        response.success = True
+        return response
+
+    def handle_load_mission(self, request, response):
+        self.get_logger().info('Received mission load request')
+        ref = (self.gps_position.latitude, self.gps_position.longitude, self.gps_position.altitude_msl)
+        try:
+            mission, notes = mission_from_request(request.request, ref)
+        except MissionError as err:
+            self.get_logger().error(f'Mision descartada: {err}')
+            self.bb.set(mission_valid=False)
+            response.success = False
+            return response
+        for note in notes:
+            self.get_logger().warn(note)
+        for i, (n, e, d) in enumerate(mission.waypoints):
+            self.get_logger().info(f'Waypoint {i + 1}: NED({n:.2f}, {e:.2f}, {d:.2f})')
+        self.bb.mission = mission
+        self.bb.set(mission_valid=True)
+        response.success = True
+        self.get_logger().info(f'Mission loaded successfully with {len(mission)} waypoints.')
+        return response
+
+
+def main(args=None) -> None:
+    print('Starting behavior-tree offboard mission...')
+    rclpy.init(args=args)
+    blackboard = MissionBlackboard()
+    bridge = Px4OffboardBridge(blackboard)
+    engine = OffboardMissionBT(blackboard, bridge)
+
+    # Separate nodes on a multi-threaded executor: a slow tick or service never delays the heartbeat
+    executor = MultiThreadedExecutor(num_threads=4)
+    executor.add_node(bridge)
+    executor.add_node(engine)
+    try:
+        executor.spin()
+    finally:
+        executor.shutdown()
+        engine.destroy_node()
+        bridge.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
