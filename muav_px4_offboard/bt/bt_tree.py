@@ -12,6 +12,7 @@
         │       ├─ ConditionQuedanWaypoints
         │       ├─ Selector "NavegacionSegura"
         │       │   ├─ Sequence "Emergencia":   ConditionEmergencia -> ActionHoverEmergencia
+        │       │   ├─ Sequence "SinCamino":    ConditionSinCamino -> ActionRecuperacionSinCamino
         │       │   ├─ Sequence "EsquivaLocal": ConditionObstaculoInRuta -> ActionEvasionLocal
         │       │   └─ ActionNavegarWPActual
         │       └─ ActionAvanzarWP
@@ -24,9 +25,9 @@ import py_trees
 
 from muav_px4_offboard.bt.bt_nodes import (
     ActionAterrizar, ActionAvanzarWP, ActionDespegue, ActionEvasionLocal, ActionHoverEmergencia,
-    ActionNavegarWPActual, ActionRetornoEmergencia, BTParams, ConditionEmergencia,
-    ConditionMisionIniciada, ConditionObstaculoInRuta, ConditionOffboardPerdido,
-    ConditionQuedanWaypoints)
+    ActionNavegarWPActual, ActionRecuperacionSinCamino, ActionRetornoEmergencia, BTParams,
+    ConditionEmergencia, ConditionMisionIniciada, ConditionObstaculoInRuta, ConditionOffboardPerdido,
+    ConditionQuedanWaypoints, ConditionSinCamino)
 
 
 def build_mission_tree(bb, commands, params: BTParams = None, now_fn=time.monotonic, logger=None):
@@ -41,6 +42,10 @@ def build_mission_tree(bb, commands, params: BTParams = None, now_fn=time.monoto
             composites.Sequence(name='Emergencia', memory=False, children=[
                 ConditionEmergencia('ConditionEmergencia', bb, p, logger),
                 ActionHoverEmergencia('ActionHoverEmergencia', bb, p, logger),
+            ]),
+            composites.Sequence(name='SinCamino', memory=False, children=[
+                ConditionSinCamino('ConditionSinCamino', bb, p, logger),
+                ActionRecuperacionSinCamino('ActionRecuperacionSinCamino', bb, p, now_fn, logger),
             ]),
             composites.Sequence(name='EsquivaLocal', memory=False, children=[
                 ConditionObstaculoInRuta('ConditionObstaculoInRuta', bb, p, logger),

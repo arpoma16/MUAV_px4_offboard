@@ -38,12 +38,34 @@ class MissionBlackboard:
             'd_umbral_activa': 3.0,                 # dynamic activation distance (m)
             'd_lateral_izq': 999.0,                 # closest obstacle on the left (m)
             'd_lateral_der': 999.0,                 # closest obstacle on the right (m)
+            'd_trasero': 999.0,                     # closest obstacle behind (m)
+            'd_arriba': 999.0,                      # closest obstacle above (m)
+            'd_abajo': 999.0,                       # closest obstacle below, ground removed (m)
+            # --- local 3D obstacle memory (perception node): closest remembered obstacle per direction ---
+            'd_mapa_frontal': 999.0,
+            'd_mapa_trasero': 999.0,
+            'd_mapa_izq': 999.0,
+            'd_mapa_der': 999.0,
+            'd_mapa_arriba': 999.0,
+            'd_mapa_abajo': 999.0,
             'robot_speed': 0.0,                     # scalar speed (m/s)
             # --- vehicle state (written by PX4 callbacks) ---
             'pos_current': [0.0, 0.0, 0.0],
+            'vel_current': [0.0, 0.0],              # [Vn, Ve] horizontal velocity (m/s)
             'heading_current': 0.0,
             'offboard_active': False,               # nav_state == OFFBOARD
             'armed': False,
+            # --- local planner (local_planner_node): 0 none, 1 free, 2 avoid, 3 no path ---
+            'plan_valid': False,                    # a fresh avoid_cmd arrived (set by the engine each tick)
+            'plan_status': 0,
+            'plan_vel': [0.0, 0.0],                 # [Vn, Ve] recommended while avoiding
+            'plan_clearance': 999.0,
+            'plan_blocked': False,
+            # --- recovery when there is no path ---
+            'recovery_attempts': 0,
+            'recovery_last': -1e9,                  # now_fn time of the last no-path recovery step
+            'aborting': False,                      # the mission was replaced by "fly home" after failed recoveries
+            'mission_backup': None,                 # the original mission while aborting
             # --- mission flow ---
             'start_requested': False,
             'mission_valid': True,                  # False after a rejected load until a valid one arrives

@@ -34,4 +34,12 @@ def generate_launch_description():
             output='screen',
             parameters=[params_file, {'namespace': namespace, 'source': source}],
         ),
+        Node(
+            package='muav_px4_offboard',
+            namespace=namespace,
+            executable='local_planner_node',
+            name='local_planner',
+            output='screen',
+            parameters=[params_file, {'namespace': namespace}],
+        ),
     ])

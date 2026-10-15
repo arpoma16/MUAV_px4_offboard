@@ -11,16 +11,18 @@
 # It exposes the same services/topics as offboard_mission.py, so run ONE of the two per vehicle.
 
 import dataclasses
+import json
 import math
 import time
 
+import py_trees
 import rclpy
 from rclpy.exceptions import ParameterUninitializedException
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy, qos_profile_sensor_data
-from std_msgs.msg import Float32MultiArray
+from std_msgs.msg import Float32MultiArray, String
 from std_srvs.srv import SetBool
 from px4_msgs.msg import (
     SensorGnss, VehicleCommand, VehicleCommandAck, VehicleGnss, VehicleLocalPosition, VehicleStatus)
@@ -51,6 +53,11 @@ class OffboardMissionBT(Node):
         self.declare_parameter('tick_rate_hz', 10.0)
         self.declare_parameter('metrics_timeout', 1.0)   # s without perception metrics -> assume clear
         self.metrics_timeout = float(self.get_parameter('metrics_timeout').value)
+        self.declare_parameter('plan_timeout', 0.5)      # s: an older local-planner result is not used
+        self.plan_timeout = float(self.get_parameter('plan_timeout').value)
+        self._plan_rx = -math.inf
+        self.declare_parameter('debug_tree', True)       # publish <ns>/bt/tree and <ns>/bt/blackboard
+        self.declare_parameter('debug_rate_hz', 2.0)
         self.declare_parameter('yaw_mode', YawMode.FACE_PATH.value)
         self.declare_parameter('waypoints', Parameter.Type.DOUBLE_ARRAY)   # flat [n, e, d, n, e, d, ...]
 
@@ -82,6 +89,10 @@ class OffboardMissionBT(Node):
             Float32MultiArray, f'{self.ns}/bt/obstacle_metrics', self.on_obstacle_metrics, qos_profile_sensor_data)
         self.create_subscription(
             VehicleCommand, f'{self.ns}/offboard/in/vehicle_command', self.on_offboard_vehicle_command, qos_profile)
+        # Local planner (separate process): we send the goal, it answers with the avoidance velocity
+        planner_qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST, depth=1)
+        self.goal_publisher = self.create_publisher(Float32MultiArray, f'{self.ns}/bt/goal', planner_qos)
+        self.create_subscription(Float32MultiArray, f'{self.ns}/bt/avoid_cmd', self.on_avoid_cmd, planner_qos)
         self.ack_publisher = self.create_publisher(
             VehicleCommandAck, f'{self.ns}/offboard/out/vehicle_command_ack', qos_profile)
 
@@ -91,6 +102,13 @@ class OffboardMissionBT(Node):
         self.gps_position = SensorGnss()
         self._metrics_rx = None
         self._last_nav_state = None
+
+        self.debug_tree = bool(self.get_parameter('debug_tree').value)
+        self._last_path = None
+        if self.debug_tree:
+            self.tree_publisher = self.create_publisher(String, f'{self.ns}/bt/tree', 1)
+            self.blackboard_publisher = self.create_publisher(String, f'{self.ns}/bt/blackboard', 1)
+            self.create_timer(1.0 / float(self.get_parameter('debug_rate_hz').value), self.publish_debug)
 
         self.tree = build_mission_tree(self.bb, self.bridge, self.params, logger=self.get_logger())
         rate = float(self.get_parameter('tick_rate_hz').value)
@@ -119,13 +137,37 @@ class OffboardMissionBT(Node):
     def tick(self) -> None:
         # Stale perception must read as "clear", not as the last obstacle forever
         if self._metrics_rx is not None and time.monotonic() - self._metrics_rx > self.metrics_timeout:
-            self.bb.set(d_obstaculo_frontal=NO_OBSTACLE, d_lateral_izq=NO_OBSTACLE, d_lateral_der=NO_OBSTACLE)
-        self.bb.set(last_tick=time.monotonic())
+            self.bb.set(d_obstaculo_frontal=NO_OBSTACLE, d_lateral_izq=NO_OBSTACLE, d_lateral_der=NO_OBSTACLE,
+                        d_trasero=NO_OBSTACLE, d_arriba=NO_OBSTACLE, d_abajo=NO_OBSTACLE,
+                        d_mapa_frontal=NO_OBSTACLE, d_mapa_trasero=NO_OBSTACLE, d_mapa_izq=NO_OBSTACLE,
+                        d_mapa_der=NO_OBSTACLE, d_mapa_arriba=NO_OBSTACLE, d_mapa_abajo=NO_OBSTACLE)
+        now = time.monotonic()
+        self.bb.set(last_tick=now, plan_valid=(now - self._plan_rx) <= self.plan_timeout)
+        if self.bb.get('setpoint_enabled'):   # the planner only works while we are flying
+            self.goal_publisher.publish(Float32MultiArray(data=[
+                float(v) for v in (*self.bb.get('pos_current'), *self.bb.get('pos_target'),
+                                   *self.bb.get('vel_current'))]))
         self.tree.tick()
+        if self.debug_tree:
+            self.log_active_path()
+
+    # --- debugging ------------------------------------------------------------------------------
+    def log_active_path(self) -> None:
+        """Log only when the set of RUNNING/SUCCESS leaves changes (no spam at the tick rate)."""
+        path = tuple(n.name for n in self.tree.root.iterate()
+                     if not n.children and n.status != py_trees.common.Status.INVALID)
+        if path != self._last_path:
+            self._last_path = path
+            self.get_logger().info('BT active leaves: ' + (', '.join(path) or '-'))
+
+    def publish_debug(self) -> None:
+        self.tree_publisher.publish(String(data=py_trees.display.unicode_tree(
+            self.tree.root, show_status=True)))
+        self.blackboard_publisher.publish(String(data=json.dumps(self.bb.snapshot(), indent=1, default=str)))
 
     # --- PX4 -> blackboard ----------------------------------------------------------------------
     def on_local_position(self, msg) -> None:
-        self.bb.set(pos_current=[msg.x, msg.y, msg.z], heading_current=msg.heading,
+        self.bb.set(pos_current=[msg.x, msg.y, msg.z], vel_current=[msg.vx, msg.vy], heading_current=msg.heading,
                     robot_speed=math.sqrt(msg.vx ** 2 + msg.vy ** 2 + msg.vz ** 2))
 
     def on_status(self, msg) -> None:
@@ -153,7 +195,20 @@ class OffboardMissionBT(Node):
             return
         self.bb.set(d_obstaculo_frontal=float(msg.data[0]), d_umbral_activa=float(msg.data[1]),
                     d_lateral_izq=float(msg.data[2]), d_lateral_der=float(msg.data[3]))
+        if len(msg.data) >= 9:   # rear / up / down are optional (older perception nodes send 6)
+            self.bb.set(d_trasero=float(msg.data[6]), d_arriba=float(msg.data[7]), d_abajo=float(msg.data[8]))
+        if len(msg.data) >= 15:  # local 3D obstacle memory (optional as well)
+            self.bb.set(d_mapa_frontal=float(msg.data[9]), d_mapa_trasero=float(msg.data[10]),
+                        d_mapa_izq=float(msg.data[11]), d_mapa_der=float(msg.data[12]),
+                        d_mapa_arriba=float(msg.data[13]), d_mapa_abajo=float(msg.data[14]))
         self._metrics_rx = time.monotonic()
+
+    def on_avoid_cmd(self, msg) -> None:
+        if len(msg.data) < 5:
+            return
+        self.bb.set(plan_status=int(msg.data[0]), plan_vel=[float(msg.data[1]), float(msg.data[2])],
+                    plan_clearance=float(msg.data[3]), plan_blocked=bool(msg.data[4]))
+        self._plan_rx = time.monotonic()
 
     def on_offboard_vehicle_command(self, msg) -> None:
         """Forward GCS vehicle commands to PX4 (same pass-through as offboard_mission.py)."""

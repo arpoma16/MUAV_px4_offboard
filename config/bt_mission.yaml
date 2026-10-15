@@ -9,6 +9,8 @@
 
     # --- offboard_mission_bt ---------------------------------------------------------------
     tick_rate_hz: 10.0          # [Hz] frecuencia del behavior tree
+    debug_tree: true            # publica <ns>/bt/tree y <ns>/bt/blackboard (texto) y loguea las hojas activas
+    debug_rate_hz: 2.0          # [Hz] frecuencia de esos topics de debug
     metrics_timeout: 1.0        # [s] sin métricas de percepción se asume camino libre
     yaw_mode: 1                 # 0 FIXED, 1 FACE_PATH, 2 FREE, 3 WP_YAW (una misión cargada por GCS lo pisa)
     # Misión por defecto, NED [n, e, d] en metros (una carga desde el GCS la reemplaza). Cuadrado de 5 m a 10 m:
@@ -18,9 +20,17 @@
     d_seguridad: 1.5            # [m] proximidad crítica -> hover
     hysteresis: 1.0             # [m] margen extra antes de soltar la evasión
     cruise_vel_xy: 5.0          # [m/s] tope de velocidad horizontal navegando
+    evasion_vel_max: 2.5        # [m/s] tope de velocidad horizontal al esquivar (menor que cruise_vel_xy)
     evasion_vel_lat: 1.5        # [m/s] velocidad lateral al esquivar
     evasion_vz_kp: 0.8          # [1/s] ganancia de mantenimiento de altura al esquivar
     evasion_vz_max: 1.0         # [m/s]
+    recovery_wait_time: 3.0     # [s] sin camino: espera en hover antes de retroceder
+    recovery_backup_time: 2.0   # [s] sin camino: retrocede por el rumbo (solo si atrás está libre)
+    recovery_max_attempts: 3    # rondas espera+retroceso antes de abortar (volar a home y aterrizar)
+    recovery_reset_time: 30.0   # [s] sin necesitar recuperación: se olvidan los intentos
+    retreat_vel_max: 0.6        # [m/s] tope de velocidad al alejarse del obstáculo (emergencia)
+    retreat_vel_min: 0.15       # [m/s] mínimo, para asegurar que sale de la zona de emergencia
+    retreat_kp: 0.5             # [1/s] velocidad por cada metro que falta para liberar la emergencia
     takeoff_height: 10.0        # [m] altura de despegue (AGL)
     takeoff_tolerance: 0.5      # [m]
     landing_height: 5.0         # [m] punto de espera sobre home antes de aterrizar
@@ -39,3 +49,43 @@
     cone_half_vfov: 0.1221      # [rad] semiángulo vertical de los conos de ObstacleInfo
     sensor_timeout: 0.5         # [s] dato de sensor más viejo que esto no se usa
     publish_rate_hz: 20.0       # [Hz] métricas hacia el BT
+
+    # --- memoria local 3D de obstáculos (perception) ---------------------------------------
+    map_enable: true
+    map_resolution: 0.25        # [m] tamaño de celda
+    map_size_xy: 20.0           # [m] lado del mapa, centrado en el dron
+    map_size_z: 10.0            # [m] alto del mapa
+    map_memory_time: 8.0        # [s] un obstáculo que ya no se ve se olvida (confianza a la mitad) tras este tiempo
+    map_self_radius: 0.5        # [m] puntos/celdas más cerca que esto son el propio dron (gimbal, patas)
+    map_vertical_band: 0.6      # [m] los sectores horizontales usan celdas a +-banda de la altura del dron
+    map_footprint_radius: 0.6   # [m] radio de la columna para arriba/abajo
+    map_max_range: 10.0         # [m]
+    map_max_confidence: 3.0     # tope de la confianza acumulada: cuanto más tiempo se ve una celda, más tarda en olvidarse
+    lidar_hit_gain: 0.05        # confianza que suma cada barrido de lidar que vuelve a ver la celda
+    cone_hit_gain: 0.1          # idem por mensaje de conos (a 10 Hz: +1 por segundo de detección)
+    cone_arc_enable: true       # cada cono horizontal marca un arco (no un punto): no sabe dónde está el obstáculo dentro del cono
+    cone_half_hfov: 0.2618      # [rad] semiángulo horizontal del cono (sim: ±15°)
+    cone_sigma_fraction: 0.5    # sigma de la campana gaussiana como fracción del semiángulo (borde = 13 % del centro)
+    cone_confidence: 0.6        # [0-1] los conos pesan menos que el lidar (se olvidan antes)
+    map_publish_hz: 10.0        # [Hz] topic del mapa (lo consume el planificador local y RViz)
+
+    # --- local_planner_node (planificador local horizontal sobre el mapa) -------------------
+    planner_rate_hz: 10.0
+    planner_horizon: 2.0        # [s] cada candidato se simula este tiempo (v_max*horizon debe caber en el mapa)
+    planner_w_goal: 1.0         # peso del progreso hacia el waypoint
+    planner_w_clear: 0.6        # peso de la holgura a los obstáculos
+    planner_w_smooth: 0.3       # peso de no cambiar de rumbo bruscamente
+    planner_n_omega: 13         # arcos por velocidad (impar: incluye el recto)
+    planner_margin: 2.0         # [m] holgura que mantienen los arcos (mayor que la zona de emergencia, d_seguridad)
+    planner_a_max: 2.0          # [m/s^2] límite de cambio de velocidad y de aceleración lateral (PX4 MPC_ACC_HOR = 3.0)
+    planner_omega_max: 1.0      # [rad/s] giro máximo del vector velocidad; a alta velocidad manda a_max/velocidad
+    planner_lookahead_time: 1.0 # [s] el comando es la velocidad del arco este tiempo adelante
+    planner_w_speed: 0.2        # peso de preferir la velocidad de evasión más alta
+    flown_path_min_step: 0.2    # [m] separación de las poses del rastro de vuelo (bt/flown_path)
+    flown_path_max_points: 3000
+    flown_path_hz: 5.0
+    goal_timeout: 1.0           # [s] meta o mapa más viejos que esto: el planificador no publica
+    map_timeout: 1.0
+    stuck_window: 15.0          # [s] esquivando sin acercarse a la meta -> sin camino (mínimo local)
+    stuck_min_gain: 0.5         # [m] acercamiento que reinicia ese reloj
+    plan_timeout: 0.5           # [s] (BT) un resultado del planificador más viejo que esto no se usa

@@ -14,6 +14,7 @@ setup(
         ('share/' + package_name, ['package.xml']),
         (os.path.join('share', package_name, 'launch'), glob(os.path.join('launch', '*launch.[pxy][yma]*'))),
         (os.path.join('share', package_name, 'config'), glob(os.path.join('config', '*.yaml'))),
+        (os.path.join('share', package_name, 'rviz'), glob(os.path.join('rviz', '*.rviz'))),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -35,6 +36,7 @@ setup(
             'gcs_heartbeat = muav_px4_offboard.gcs.gcs_heartbeat:main',
             'offboard_mission_bt = muav_px4_offboard.bt.offboard_mission_bt:main',
             'perception_node = muav_px4_offboard.bt.perception_node:main',
+            'local_planner_node = muav_px4_offboard.bt.local_planner_node:main',
         ],
     },
     scripts=[]
