@@ -1,0 +1,104 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+  - Class: rviz_common/Views
+    Name: Views
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Enabled: true
+      Cell Size: 1
+      Plane Cell Count: 40
+      Color: 120; 120; 120
+      Reference Frame: <Fixed Frame>
+    - Class: rviz_default_plugins/TF
+      Name: TF
+      Enabled: true
+      Show Names: false
+      Marker Scale: 1
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Local map (occupied cells)
+      Enabled: true
+      Topic:
+        Value: /uav_1/bt/local_map
+        Depth: 1
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+        History Policy: Keep Last
+      Style: Boxes
+      Size (m): 0.25
+      Alpha: 0.7
+      Color Transformer: Intensity
+      Channel Name: intensity
+      Use rainbow: true
+      Autocompute Intensity Bounds: false
+      Min Intensity: 0.5
+      Max Intensity: 3
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Emergency (sphere and directions)
+      Enabled: true
+      Topic:
+        Value: /uav_1/bt/local_map_markers
+        Depth: 1
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+        History Policy: Keep Last
+    - Class: rviz_default_plugins/MarkerArray
+      Name: Local planner (goal line and chosen path)
+      Enabled: true
+      Topic:
+        Value: /uav_1/bt/local_plan_markers
+        Depth: 1
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+        History Policy: Keep Last
+    - Class: rviz_default_plugins/Path
+      Name: Flown path
+      Enabled: true
+      Topic:
+        Value: /uav_1/bt/flown_path
+        Depth: 1
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+        History Policy: Keep Last
+      Color: 255; 255; 255
+      Line Style: Billboards
+      Line Width: 0.06
+      Alpha: 0.9
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Lidar (raw)
+      Enabled: true
+      Topic:
+        Value: /uav_1/lidar/points
+        Depth: 1
+        Reliability Policy: Best Effort
+        Durability Policy: Volatile
+        History Policy: Keep Last
+      Style: Points
+      Size (Pixels): 2
+      Color Transformer: FlatColor
+      Color: 80; 160; 255
+  Global Options:
+    Fixed Frame: uav_1/odom
+    Frame Rate: 30
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+    - Class: rviz_default_plugins/FocusCamera
+  Views:
+    Current:
+      Class: rviz_default_plugins/ThirdPersonFollower
+      Target Frame: uav_1/base_link
+      Distance: 14
+      Pitch: 0.6
+      Yaw: 3.14159
+      Focal Point:
+        X: 0
+        Y: 0
+        Z: 0
+      Focal Shape Size: 0.05
+      Focal Shape Fixed Size: true
+      Invert Z Axis: false
+      Near Clip Distance: 0.01
