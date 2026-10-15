@@ -75,3 +75,17 @@ def test_transform_points_applies_rotation_then_translation():
     q = (0.0, 0.0, math.sin(math.pi / 4), math.cos(math.pi / 4))
     out = P.transform_points([[1.0, 0.0, 0.0]], (10.0, 0.0, 2.0), q)
     assert out[0] == pytest.approx([10.0, 1.0, 2.0])
+
+
+def test_down_cone_ignores_the_ground_and_keeps_obstacles_below():
+    assert P.down_without_ground(math.inf, 10.0, 0.0) == P.NO_OBSTACLE
+    assert P.down_without_ground(10.0, 10.0, 0.0) == P.NO_OBSTACLE          # the ground itself
+    assert P.down_without_ground(11.5, 10.0, math.radians(30.0)) == P.NO_OBSTACLE   # ground, tilted (10/cos30)
+    assert P.down_without_ground(10.4, 10.0, math.radians(30.0)) == 10.4             # shorter than the ground
+    assert P.down_without_ground(2.0, 10.0, 0.0) == 2.0                    # something under the vehicle
+
+
+def test_rear_distance_only_sees_the_rear_sector():
+    pts = np.array([[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-3.0, 0.5, 0.0], [-1.5, -0.2, 0.0]])
+    assert P.rear_distance(pts) == pytest.approx(math.hypot(1.5, 0.2))
+    assert P.rear_distance(np.array([[2.0, 0.0, 0.0]])) == P.NO_OBSTACLE

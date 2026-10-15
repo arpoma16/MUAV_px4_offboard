@@ -40,6 +40,19 @@ def cone_without_ground(distance: float, height_agl: float, pitch: float, half_v
     return NO_OBSTACLE if distance >= ground_range else distance
 
 
+def down_without_ground(distance: float, height_agl: float, pitch: float, margin: float = 0.35) -> float:
+    """Keep a downward cone reading only if it is an obstacle below the vehicle, not the ground.
+
+    Over flat ground the downward ray reads about ``height_agl / cos(pitch)``. A reading clearly shorter
+    than that (by more than ``margin``) is something between the vehicle and the ground.
+    Returns the distance, or NO_OBSTACLE when it is the ground or nothing was seen.
+    """
+    if not math.isfinite(distance):
+        return NO_OBSTACLE
+    ground_range = max(height_agl, 0.0) / max(math.cos(pitch), 0.2)
+    return distance if distance < ground_range - margin else NO_OBSTACLE
+
+
 def _clean(points: np.ndarray) -> np.ndarray:
     pts = np.asarray(points, dtype=float).reshape(-1, 3)
     return pts[np.isfinite(pts).all(axis=1)]
@@ -89,6 +102,19 @@ def lateral_distances(points_body, max_range: float = 50.0):
     return closest((ang >= 45.0) & (ang <= 135.0)), closest((ang <= -45.0) & (ang >= -135.0))
 
 
+def rear_distance(points_body, max_range: float = 50.0) -> float:
+    """Closest point in the rear sector (|angle| >= 135 deg from the heading)."""
+    pts = _clean(points_body)
+    if pts.size == 0:
+        return NO_OBSTACLE
+    ang = np.degrees(np.arctan2(pts[:, 1], pts[:, 0]))
+    mask = np.abs(ang) >= 135.0
+    if not mask.any():
+        return NO_OBSTACLE
+    d = float(np.min(np.hypot(pts[mask, 0], pts[mask, 1])))
+    return d if d <= max_range else NO_OBSTACLE
+
+
 def quat_to_matrix(x: float, y: float, z: float, w: float) -> np.ndarray:
     """Rotation matrix of a unit quaternion (x, y, z, w)."""
     n = math.sqrt(x * x + y * y + z * z + w * w) or 1.0
@@ -98,6 +124,11 @@ def quat_to_matrix(x: float, y: float, z: float, w: float) -> np.ndarray:
         [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
         [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
     ])
+
+
+def yaw_from_quat(x: float, y: float, z: float, w: float) -> float:
+    """Yaw (rad, counter-clockwise from +x) of a quaternion (x, y, z, w)."""
+    return math.atan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
 
 
 def transform_points(points, translation, quat_xyzw) -> np.ndarray:
