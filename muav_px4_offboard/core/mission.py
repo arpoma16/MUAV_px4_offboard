@@ -7,7 +7,7 @@ headings returned in radians from north.
 
 import math
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import Enum, IntEnum
 
 from muav_px4_offboard.core.coordinate_transform import gps_to_ned
 
@@ -29,6 +29,16 @@ class YawMode(Enum):
     WP_YAW = 3
 
 
+class FinishAction(IntEnum):
+    """What the vehicle does when the last waypoint is done (``finish_action`` of the GCS Mission message)."""
+    HOVER = 0                       # MISSION_FINISHED_NO_ACTION: hover at the last waypoint
+    GO_HOME = 1                     # return to home and land
+    AUTO_LANDING = 2                # land at the last waypoint
+    GO_TO_FIRST_WAYPOINT = 3        # fly back to waypoint 0 and hover there
+    CONTINUE_UNTIL_STOP = 4         # start over from waypoint 0, again and again, until a stop is requested
+    VISUAL_LANDING = 5              # land at the last waypoint guided by the downward camera (ArUco marker)
+
+
 class MissionError(ValueError):
     """The mission cannot be flown; the message says why."""
 
@@ -41,12 +51,24 @@ def coerce_yaw_mode(value, default: YawMode = YawMode.FACE_PATH):
         return default, False
 
 
+def coerce_finish_action(value, default: FinishAction = FinishAction.GO_HOME):
+    """Return (FinishAction, valid). ``None`` (the client has no such field) and unknown values give ``default``;
+    only an unknown value is reported as invalid."""
+    if value is None:
+        return default, True
+    try:
+        return FinishAction(int(value)), True
+    except ValueError:
+        return default, False
+
+
 @dataclass
 class Mission:
     waypoints: list                      # [[north, east, down], ...]
     yaw_deg: list = field(default_factory=list)   # one per waypoint, NaN = not defined
     yaw_mode: YawMode = YawMode.FACE_PATH
     index: int = 0
+    finish_action: FinishAction = FinishAction.GO_HOME
 
     def __post_init__(self):
         if not self.waypoints:
@@ -65,8 +87,8 @@ class Mission:
         )
 
     @classmethod
-    def from_geodetic(cls, waypoints_llh, ref_llh, yaw_deg=None,
-                      yaw_mode: YawMode = YawMode.FACE_PATH) -> 'Mission':
+    def from_geodetic(cls, waypoints_llh, ref_llh, yaw_deg=None, yaw_mode: YawMode = YawMode.FACE_PATH,
+                      finish_action: FinishAction = FinishAction.GO_HOME) -> 'Mission':
         """Build a mission from (lat, lon, altitude_agl) tuples relative to ``ref_llh``.
 
         Raises MissionError (naming the offending waypoint) if the altitude is out of the safe range.
@@ -80,7 +102,7 @@ class Mission:
                     f'waypoint {i + 1} rejected: altitude AGL={alt:.2f}m gives NED down={down:.2f}m, '
                     f'outside the safe range [-{MAX_WP_ALTITUDE_AGL}, {MIN_WP_ALTITUDE_AGL}]')
             waypoints.append(list(ned))
-        return cls(waypoints=waypoints, yaw_deg=list(yaw_deg or []), yaw_mode=yaw_mode)
+        return cls(waypoints=waypoints, yaw_deg=list(yaw_deg or []), yaw_mode=yaw_mode, finish_action=finish_action)
 
     def __len__(self) -> int:
         return len(self.waypoints)
@@ -131,4 +153,10 @@ def mission_from_request(req, ref_llh):
     if 0 < len(yaw_deg) < len(waypoints):
         notes.append('hay waypoints sin yaw definido, se usara el modo de yaw por defecto')
 
-    return Mission.from_geodetic(waypoints, ref_llh, yaw_deg=yaw_deg, yaw_mode=yaw_mode), notes
+    raw_finish = getattr(req, 'finish_action', None)
+    finish_action, valid = coerce_finish_action(raw_finish)
+    if not valid:
+        notes.append(f'finish_action {raw_finish} invalido, usando {finish_action.name} por defecto')
+
+    return Mission.from_geodetic(waypoints, ref_llh, yaw_deg=yaw_deg, yaw_mode=yaw_mode,
+                                 finish_action=finish_action), notes

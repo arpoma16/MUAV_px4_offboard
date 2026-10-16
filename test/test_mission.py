@@ -3,7 +3,8 @@ import math
 import pytest
 
 from muav_px4_offboard.core.mission import (
-    DEFAULT_HEADING, MAX_WP_ALTITUDE_AGL, Mission, MissionError, YawMode, coerce_yaw_mode)
+    DEFAULT_HEADING, MAX_WP_ALTITUDE_AGL, FinishAction, Mission, MissionError, YawMode, coerce_finish_action,
+    coerce_yaw_mode)
 
 REF = (43.4726, -8.1788, 100.0)
 
@@ -110,3 +111,39 @@ def test_mission_from_request_rejects_an_empty_mission():
     from muav_px4_offboard.core.mission import mission_from_request
     with pytest.raises(MissionError):
         mission_from_request(_Req([]), REF)
+
+
+# --- finish_action ---------------------------------------------------------------------------------------
+@pytest.mark.parametrize('value, expected', [
+    (0, FinishAction.HOVER), (1, FinishAction.GO_HOME), (2, FinishAction.AUTO_LANDING),
+    (3, FinishAction.GO_TO_FIRST_WAYPOINT), (4, FinishAction.CONTINUE_UNTIL_STOP), (5, FinishAction.VISUAL_LANDING)])
+def test_every_finish_action_of_the_gcs_message_is_known(value, expected):
+    assert coerce_finish_action(value) == (expected, True)
+
+
+def test_a_missing_finish_action_goes_home_and_an_unknown_one_is_reported():
+    assert coerce_finish_action(None) == (FinishAction.GO_HOME, True)          # a client with no such field
+    assert coerce_finish_action(9) == (FinishAction.GO_HOME, False)
+    assert coerce_finish_action(-1) == (FinishAction.GO_HOME, False)
+    assert Mission(waypoints=[[1.0, 0.0, -5.0]]).finish_action == FinishAction.GO_HOME   # internal missions: as before
+
+
+class _ReqFinish(_Req):
+    def __init__(self, finish_action, **kw):
+        super().__init__([_Wp(REF[0] + 0.001, REF[1], 10.0)], **kw)
+        self.finish_action = finish_action
+
+
+def test_mission_from_request_carries_the_finish_action():
+    from muav_px4_offboard.core.mission import mission_from_request
+    mission, notes = mission_from_request(_ReqFinish(0), REF)
+    assert mission.finish_action == FinishAction.HOVER and not any('finish_action' in n for n in notes)
+    assert mission_from_request(_ReqFinish(5), REF)[0].finish_action == FinishAction.VISUAL_LANDING
+
+
+def test_mission_from_request_without_the_field_goes_home_and_a_bad_value_is_a_note():
+    from muav_px4_offboard.core.mission import mission_from_request
+    mission, notes = mission_from_request(_Req([_Wp(REF[0], REF[1], 10.0)]), REF)            # no finish_action attribute
+    assert mission.finish_action == FinishAction.GO_HOME and not any('finish_action' in n for n in notes)
+    mission, notes = mission_from_request(_ReqFinish(42), REF)
+    assert mission.finish_action == FinishAction.GO_HOME and any('finish_action' in n for n in notes)
