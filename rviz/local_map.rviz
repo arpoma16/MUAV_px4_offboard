@@ -36,6 +36,18 @@ Visualization Manager:
       Autocompute Intensity Bounds: false
       Min Intensity: 0.5
       Max Intensity: 3
+    - Class: rviz_default_plugins/Map
+      Name: Map window (top-down slice, debug)
+      Enabled: false
+      Topic:
+        Value: /uav_1/bt/local_map_grid
+        Depth: 1
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+        History Policy: Keep Last
+      Color Scheme: costmap
+      Alpha: 0.5
+      Draw Behind: false
     - Class: rviz_default_plugins/MarkerArray
       Name: Emergency (sphere and directions)
       Enabled: true
@@ -87,6 +99,17 @@ Visualization Manager:
     - Class: rviz_default_plugins/MoveCamera
     - Class: rviz_default_plugins/Select
     - Class: rviz_default_plugins/FocusCamera
+  Tools:
+    - Class: rviz_default_plugins/Interact
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/Select
+    - Class: rviz_default_plugins/SetGoal
+      Topic:
+        Value: /uav_1/bt/debug_goal
+        Depth: 5
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Reliability Policy: Reliable
   Views:
     Current:
       Class: rviz_default_plugins/ThirdPersonFollower

@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 
 from muav_px4_offboard.core.local_planner import (
-    STATUS_AVOID, STATUS_FREE, STATUS_NO_PATH, LocalPlanner, PlannerParams, ProgressMonitor, enu_to_ned,
-    ned_to_enu)
+    STATUS_AVOID, STATUS_FREE, STATUS_NO_PATH, LocalPlanner, PlannerParams, ProgressMonitor, SandboxGoal,
+    VelocityEstimator, enu_to_ned, ned_to_enu)
 
 POS = (0.0, 0.0, 10.0)
 GOAL = (20.0, 0.0, 10.0)        # straight ahead, east
@@ -14,6 +14,11 @@ GOAL = (20.0, 0.0, 10.0)        # straight ahead, east
 def wall(x, y0, y1, z=10.0, step=0.25):
     ys = np.arange(y0, y1 + step, step)
     return np.column_stack([np.full_like(ys, x), ys, np.full_like(ys, z)])
+
+
+def span(x, a, b):
+    """Wall at ``x`` between y=a and y=b, in either order."""
+    return wall(x, min(a, b), max(a, b))
 
 
 def planner(**kw):
@@ -181,3 +186,91 @@ def test_following_the_plan_never_enters_the_emergency_zone(name, cells, tau):
 def test_it_flies_between_two_obstacles_when_the_gap_is_wide_enough():
     cells = np.vstack([_pole(8.0, 2.5), _pole(8.0, -2.5)])             # 5 m apart, 2 m clear on each side
     assert _simulate(cells, 0.6) >= 1.9
+
+
+# --- side lock (off by default) -------------------------------------------------------------------------
+def _locked(**kw):
+    return planner(side_lock_time=6.0, **kw)
+
+
+def test_side_lock_is_off_by_default_and_without_a_clock():
+    r = planner().plan(wall(9.0, -1.0, 1.0), POS, GOAL, vel=(2.0, 0.0), t=0.0)
+    assert r.side != 0                                                     # the side is reported...
+    pl = _locked()
+    assert pl.plan(wall(9.0, -1.0, 1.0), POS, GOAL, vel=(2.0, 0.0)).status == STATUS_AVOID   # ...and no clock = no lock
+    assert pl._lock_side == 0
+
+
+def test_side_lock_keeps_the_side_even_if_the_other_one_becomes_better():
+    cells = wall(9.0, -1.0, 1.0)
+    pl = _locked()
+    first = pl.plan(cells, POS, GOAL, vel=(2.0, 0.0), t=0.0)
+    s = first.side
+    assert s != 0
+    # the wall grows on the chosen side: the other side is now clearly the shorter detour
+    longer = np.vstack([cells, span(9.0, s * 1.0, s * 2.6)])
+    free = planner().plan(longer, POS, GOAL, vel=(2.0, 0.0), t=1.0)
+    locked = pl.plan(longer, POS, GOAL, vel=(2.0, 0.0), t=1.0)
+    assert free.side == -s                                                 # without the lock it flips
+    assert locked.side == s and not locked.flipped                         # with the lock it stays
+
+
+def test_side_lock_known_limit_it_prefers_fleeing_on_its_side_over_flipping():
+    # Documents a limit rather than a feature: a locked side is only broken when NO arc at all is valid on it, and an
+    # arc that turns away from the wall is valid, so the planner flees instead of flipping (the trap Nav2 warns of).
+    cells = wall(9.0, -1.0, 1.0)
+    pl = _locked()
+    s = pl.plan(cells, POS, GOAL, vel=(2.0, 0.0), t=0.0).side
+    closed = np.vstack([cells, span(9.0, s * 1.0, s * 40.0)])
+    r = pl.plan(closed, POS, GOAL, vel=(2.0, 0.0), t=1.0)
+    assert r.status == STATUS_AVOID and r.side == s and not r.flipped
+    assert r.path[-1][0] < 9.0                                              # it did not even cross the wall line
+
+
+def test_side_lock_expires_with_time_and_with_a_new_goal():
+    cells = wall(9.0, -1.0, 1.0)
+    pl = _locked()
+    s = pl.plan(cells, POS, GOAL, vel=(2.0, 0.0), t=0.0).side
+    longer = np.vstack([cells, span(9.0, s * 1.0, s * 2.6)])
+    assert pl.plan(longer, POS, GOAL, vel=(2.0, 0.0), t=100.0).side == -s            # 6 s lock long expired
+    pl2 = _locked()
+    pl2.plan(cells, POS, GOAL, vel=(2.0, 0.0), t=0.0)
+    assert pl2._lock_active((20.0, 0.0), 1.0) and not pl2._lock_active((20.0, 30.0), 1.0)   # goal moved
+
+
+# --- sandbox (watching the planner without a mission) ---------------------------------------------------
+def test_velocity_estimator_follows_the_motion_and_is_zero_at_rest():
+    est = VelocityEstimator(window=0.3)
+    assert est.update(0.0, (0.0, 0.0)) == (0.0, 0.0)                      # no history yet
+    for i in range(1, 11):
+        v = est.update(0.1 * i, (0.2 * i, -0.1 * i))                      # 2 m/s east, -1 m/s north
+    assert v == pytest.approx((2.0, -1.0))
+    still = VelocityEstimator()
+    for i in range(10):
+        v = still.update(0.1 * i, (5.0, 5.0))
+    assert v == pytest.approx((0.0, 0.0))
+
+
+def test_sandbox_goal_ends_when_reached_after_the_timeout_or_when_replaced():
+    g = SandboxGoal(reach=1.0, timeout=10.0)
+    assert g.active((0.0, 0.0), 0.0) == (None, None)                      # nothing set
+    g.set((20.0, 0.0), 0.0)
+    assert g.active((0.0, 0.0), 1.0) == ((20.0, 0.0), None)
+    assert g.active((19.5, 0.2), 2.0) == (None, 'reached')                # within 1 m
+    assert g.active((0.0, 0.0), 3.0) == (None, None)                      # and it stays ended
+    g.set((20.0, 0.0), 0.0)
+    assert g.active((0.0, 0.0), 11.0) == (None, 'timeout')
+    g.set((20.0, 0.0), 0.0)
+    g.set((0.0, 30.0), 5.0)                                               # a new one replaces it
+    assert g.active((0.0, 0.0), 6.0) == ((0.0, 30.0), None)
+    g.clear()
+    assert g.active((0.0, 0.0), 6.5) == (None, None)
+
+
+def test_the_planner_works_towards_a_hand_picked_goal_from_a_hover():
+    # what the sandbox does each cycle: the vehicle hovers (velocity ~ 0) and the goal is wherever it was clicked
+    cells = wall(9.0, -3.0, 3.0)
+    r = planner().plan(cells, POS, (30.0, 0.0, POS[2]), vel=(0.0, 0.0), t=0.0)
+    assert r.status == STATUS_AVOID and r.blocked and abs(r.vel[1]) > 0.0     # it draws a way around the remembered wall
+    free = planner().plan(cells, POS, (0.0, 30.0, POS[2]), vel=(0.0, 0.0), t=0.0)
+    assert free.status == STATUS_FREE                                         # a goal off to the side is not blocked

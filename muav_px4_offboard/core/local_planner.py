@@ -15,6 +15,14 @@ dropped and the best one by progress, clearance, smoothness and speed wins (AVOI
 
 The command is the velocity of the chosen arc a short lookahead ahead, so the vehicle follows a tangent
 curve instead of cutting at an angle it cannot take.
+
+Side lock (like Nav2's DWB OscillationCritic): once an arc passing to one side of the straight path to the goal is
+chosen, arcs passing to the OTHER side are illegal while avoidance goes on, until ``side_lock_time`` seconds pass
+without avoiding, the goal changes, or no arc is left on the locked side (then it may flip). It also survives the
+FREE phases between maneuvers. Off by default: in a closed-loop benchmark (4 cones -> map -> planner -> emergency
+against walls of 6-30 m) it made no difference or was worse, the real cause of the hairpins being the blind wedges
+between the cones (see ``evasion_face_velocity``). It is kept for scenarios where the planner itself dithers.
+Known limit: it is only broken when no arc at all is valid on the locked side, so it can prefer fleeing along it to flipping.
 """
 
 import math
@@ -62,6 +70,8 @@ class PlannerParams:
     w_smooth: float = 0.3
     w_speed: float = 0.2
     clear_cap: float = 3.0          # m beyond the clearance limit that still adds clearance score
+    side_deadband: float = 1.0      # m, an arc ending within this of the straight path counts as "no side"
+    side_lock_time: float = 0.0     # s, the chosen side is kept this long after the last avoidance (0 = off, see note)
 
 
 @dataclass
@@ -73,6 +83,8 @@ class PlanResult:
     path: np.ndarray = field(default_factory=lambda: np.zeros((0, 2)))   # chosen arc (or straight) trajectory
     dist_goal: float = 0.0
     omega: float = 0.0              # rad/s, turn rate of the chosen arc
+    side: int = 0                   # +1 / -1: the chosen arc passes to the left / right of the straight path
+    flipped: bool = False           # the side lock had to be broken (no valid arc was left on the locked side)
 
 
 class LocalPlanner:
@@ -81,10 +93,14 @@ class LocalPlanner:
         self.p = params or PlannerParams()
         self._engaged = False
         self._prev_omega = None
+        self._lock_side = 0          # +1 left / -1 right of the straight path, 0 none
+        self._lock_t = None          # time of the last avoidance that kept the lock
+        self._lock_goal = None
 
     def reset(self) -> None:
         self._engaged = False
         self._prev_omega = None
+        self._lock_side = 0
 
     # --- helpers --------------------------------------------------------------------------------
     def _tree(self, cells, pos):
@@ -138,9 +154,21 @@ class LocalPlanner:
         return (speed * math.cos(headings[k]), speed * math.sin(headings[k]))
 
     # --- planning -------------------------------------------------------------------------------
-    def plan(self, cells, pos, goal, vel=(0.0, 0.0)) -> PlanResult:
+    def _lock_active(self, goal, t) -> bool:
+        """The side lock needs a clock (``t``); it ends with the time limit or when the goal moves."""
+        p = self.p
+        if self._lock_side == 0 or t is None or p.side_lock_time <= 0.0 or self._lock_t is None:
+            return False
+        if t - self._lock_t > p.side_lock_time or math.hypot(goal[0] - self._lock_goal[0],
+                                                              goal[1] - self._lock_goal[1]) > 1.0:
+            self._lock_side = 0
+            return False
+        return True
+
+    def plan(self, cells, pos, goal, vel=(0.0, 0.0), t=None) -> PlanResult:
         """``cells``: Nx3 occupied cells (ENU), ``pos``: vehicle (x, y, z), ``goal``: (x, y[, z]),
-        ``vel``: current horizontal velocity (vx, vy) of the vehicle."""
+        ``vel``: current horizontal velocity (vx, vy) of the vehicle, ``t``: current time in seconds (enables
+        the side lock; without it the lock is off)."""
         p = self.p
         origin = np.asarray(pos[:2], dtype=float)
         to_goal = np.asarray(goal[:2], dtype=float) - origin
@@ -176,24 +204,44 @@ class LocalPlanner:
                                                       float(omega), reach)
                 arcs.append((float(omega), v_evade * fraction, path, self._clearance(tree, path), headings, times))
 
-        for limit in (p.inflate, p.hard_inflate):
+        lock = self._lock_side if self._lock_active(goal, t) else 0
+
+        def lateral_side(path):
+            end = path[-1] - origin
+            lat = goal_dir[0] * end[1] - goal_dir[1] * end[0]      # > 0: the arc ends to the left of the goal line
+            return 0 if abs(lat) < p.side_deadband else (1 if lat > 0 else -1)
+
+        # Preference order: the locked side at the preferred clearance, the locked side at the hard clearance,
+        # and only then (nothing valid on that side) the other side
+        passes = [(p.inflate, lock), (p.hard_inflate, lock)] + ([(p.inflate, 0), (p.hard_inflate, 0)] if lock else [])
+        for limit, locked_to in passes:
             best_score, best = -math.inf, None
             for omega, speed, path, clearance, headings, times in arcs:
                 if clearance < limit:
                     continue
+                side = lateral_side(path)
+                if locked_to and side == -locked_to:
+                    continue                                       # illegal: it would flip the side
                 progress = (dist_goal - float(np.hypot(*(path[-1] - np.asarray(goal[:2]))))) / reach
                 clear_score = min(clearance - limit, p.clear_cap) / p.clear_cap
                 smooth = 0.0 if self._prev_omega is None else -abs(omega - self._prev_omega) / (2.0 * p.omega_max)
                 score = (p.w_goal * max(-1.0, min(1.0, progress)) + p.w_clear * clear_score +
                          p.w_smooth * smooth + p.w_speed * speed / v_evade)
                 if score > best_score:
-                    best_score, best = score, (omega, speed, path, clearance, headings, times)
+                    best_score, best = score, (omega, speed, path, clearance, headings, times, side)
             if best is not None:
                 self._prev_omega = best[0]
+                side = best[6]
+                if t is not None and p.side_lock_time > 0.0:
+                    if side != 0:
+                        self._lock_side, self._lock_goal = side, tuple(goal[:2])
+                    if self._lock_side != 0:
+                        self._lock_t = t                           # avoiding: the lock stays alive
                 return PlanResult(STATUS_AVOID, self._command(best[4], best[5], best[1]), best[3], True, best[2],
-                                  dist_goal, best[0])
+                                  dist_goal, best[0], side, flipped=bool(lock and locked_to == 0))
 
         self._prev_omega = None
+        self._lock_side = 0
         return PlanResult(STATUS_NO_PATH, (0.0, 0.0), clear_straight, True, straight, dist_goal)
 
 
@@ -216,3 +264,53 @@ class ProgressMonitor:
             self._best, self._t_best = dist_goal, t
             return False
         return (t - self._t_best) > self.window
+
+
+class VelocityEstimator:
+    """Horizontal velocity from a stream of positions, for when nothing else provides it (e.g. the vehicle is held or
+    moved by hand while the planner is being debugged). Uses the oldest sample at least ``window`` seconds old."""
+
+    def __init__(self, window: float = 0.3, keep: float = 1.0):
+        self.window, self.keep = window, keep
+        self._samples = []
+
+    def update(self, t: float, pos) -> tuple:
+        self._samples.append((t, (float(pos[0]), float(pos[1]))))
+        while self._samples and t - self._samples[0][0] > self.keep:
+            self._samples.pop(0)
+        old = [s for s in self._samples if t - s[0] >= self.window]
+        if not old:
+            return (0.0, 0.0)
+        t0, p0 = old[-1]
+        return ((pos[0] - p0[0]) / (t - t0), (pos[1] - p0[1]) / (t - t0))
+
+    def reset(self) -> None:
+        self._samples = []
+
+
+class SandboxGoal:
+    """A goal picked by hand (RViz) to watch the planner while no mission is flying. It ends when the vehicle gets within
+    ``reach`` of it, after ``timeout`` seconds, or when a new one is set. A mission goal always takes precedence."""
+
+    def __init__(self, reach: float = 1.0, timeout: float = 120.0):
+        self.reach, self.timeout = reach, timeout
+        self._goal = None
+        self._t = None
+
+    def set(self, xy, t: float) -> None:
+        self._goal, self._t = (float(xy[0]), float(xy[1])), t
+
+    def clear(self) -> None:
+        self._goal = None
+
+    def active(self, pos, t: float):
+        """Returns (goal xy or None, reason it ended or None)."""
+        if self._goal is None:
+            return None, None
+        if t - self._t > self.timeout:
+            self._goal = None
+            return None, 'timeout'
+        if math.hypot(self._goal[0] - pos[0], self._goal[1] - pos[1]) <= self.reach:
+            self._goal = None
+            return None, 'reached'
+        return self._goal, None
