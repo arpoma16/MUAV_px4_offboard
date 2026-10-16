@@ -16,22 +16,28 @@ import math
 import time
 
 import py_trees
+import py_trees_ros.trees
 import rclpy
 from rclpy.exceptions import ParameterUninitializedException
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy, qos_profile_sensor_data
-from std_msgs.msg import Float32MultiArray, String
+from geometry_msgs.msg import PoseStamped
+from std_msgs.msg import Bool, Float32MultiArray, String
 from std_srvs.srv import SetBool
 from px4_msgs.msg import (
     SensorGnss, VehicleCommand, VehicleCommandAck, VehicleGnss, VehicleLocalPosition, VehicleStatus)
-from muav_gcs_interfaces.srv import LoadMission
+from muav_gcs_interfaces.msg import GCSCommand as GCSCommandMsg, GCSCommandAck
+from muav_gcs_interfaces.srv import GCSCommand, LoadMission
 
-from muav_px4_offboard.bt.blackboard import MissionBlackboard
+from muav_px4_offboard.bt.blackboard import BlackboardMirror, MissionBlackboard
+from muav_px4_offboard.bt import commands as C
 from muav_px4_offboard.bt.bt_nodes import BTParams
+from muav_px4_offboard.bt.manual_commands import ManualCommands
 from muav_px4_offboard.bt.bt_tree import build_mission_tree
 from muav_px4_offboard.core.mission import Mission, MissionError, YawMode, mission_from_request
+from muav_px4_offboard.core import visual_landing as VL
 from muav_px4_offboard.core.perception import NO_OBSTACLE
 from muav_px4_offboard.bt.px4_offboard_bridge import Px4OffboardBridge
 from muav_px4_offboard.core.px4_topics import fmu_out_topic
@@ -95,6 +101,21 @@ class OffboardMissionBT(Node):
         self.create_subscription(Float32MultiArray, f'{self.ns}/bt/avoid_cmd', self.on_avoid_cmd, planner_qos)
         self.ack_publisher = self.create_publisher(
             VehicleCommandAck, f'{self.ns}/offboard/out/vehicle_command_ack', qos_profile)
+        # Downward camera (aruco_pose_estimator), only used by the VISUAL_LANDING finish action
+        self.create_subscription(PoseStamped, f'{self.ns}/aruco_estimated/pose', self.on_marker_pose, 10)
+        self.create_subscription(Bool, f'{self.ns}/aruco_estimated/detected', self.on_marker_detected, 10)
+        self._marker_detected, self._marker_pose_rx = False, -math.inf
+        self.create_timer(1.0, self.check_camera)
+
+        # GCS -> UAV commands: pause / resume / relative move / cancel. The reply is immediate; the progress and the end of
+        # a move come on <ns>/offboard/out/gcs_command_ack (as with the PX4 vehicle commands)
+        self.manual = ManualCommands(self.bb, self.params)
+        self._check_command_ids()
+        self.gcs_ack_publisher = self.create_publisher(
+            GCSCommandAck, f'{self.ns}/offboard/out/gcs_command_ack', QoSProfile(
+                reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST, depth=10))
+        self.create_service(GCSCommand, f'{self.ns}/offboard/gcs_command', self.handle_gcs_command)
+        self.create_timer(1.0, self.publish_move_progress)
 
         self.create_service(LoadMission, f'{self.ns}/offboard/mission_load', self.handle_load_mission)
         self.create_service(SetBool, f'{self.ns}/offboard/mission/start_stop', self.handle_start_stop)
@@ -110,7 +131,12 @@ class OffboardMissionBT(Node):
             self.blackboard_publisher = self.create_publisher(String, f'{self.ns}/bt/blackboard', 1)
             self.create_timer(1.0 / float(self.get_parameter('debug_rate_hz').value), self.publish_debug)
 
-        self.tree = build_mission_tree(self.bb, self.bridge, self.params, logger=self.get_logger())
+        # build_mission_tree stays plain py_trees (unit-testable without ROS); here the same root is wrapped
+        # so the tree publishes <node>/snapshots, consumed by py_trees_ros_viewer.
+        plain_tree = build_mission_tree(self.bb, self.bridge, self.params, logger=self.get_logger())
+        self.tree = py_trees_ros.trees.BehaviourTree(root=plain_tree.root, unicode_tree_debug=False)
+        self.tree.setup(node=self, timeout=15.0)
+        self.bb_mirror = BlackboardMirror(self.bb)   # values shown in the viewer's blackboard panel
         rate = float(self.get_parameter('tick_rate_hz').value)
         self.timer = self.create_timer(1.0 / rate, self.tick)
         self.get_logger().info(f'Behavior tree ticking at {rate} Hz, {len(self.bb.mission)} waypoints')
@@ -142,11 +168,16 @@ class OffboardMissionBT(Node):
                         d_mapa_frontal=NO_OBSTACLE, d_mapa_trasero=NO_OBSTACLE, d_mapa_izq=NO_OBSTACLE,
                         d_mapa_der=NO_OBSTACLE, d_mapa_arriba=NO_OBSTACLE, d_mapa_abajo=NO_OBSTACLE)
         now = time.monotonic()
-        self.bb.set(last_tick=now, plan_valid=(now - self._plan_rx) <= self.plan_timeout)
+        self.bb.set(perception_fresh=self._metrics_rx is not None and now - self._metrics_rx <= self.metrics_timeout)
+        for event in self.bb.pop_events():          # results of GCS commands that finished while the tree was running
+            self.publish_gcs_ack(event['command'], event['result'], event['reason'], event['param2'])
+        self.bb.set(last_tick=now, plan_valid=(now - self._plan_rx) <= self.plan_timeout,
+                    marker_seen=self._marker_detected and (now - self._marker_pose_rx) <= self.params.visual_marker_timeout)
         if self.bb.get('setpoint_enabled'):   # the planner only works while we are flying
             self.goal_publisher.publish(Float32MultiArray(data=[
                 float(v) for v in (*self.bb.get('pos_current'), *self.bb.get('pos_target'),
                                    *self.bb.get('vel_current'))]))
+        self.bb_mirror.sync()
         self.tree.tick()
         if self.debug_tree:
             self.log_active_path()
@@ -210,10 +241,58 @@ class OffboardMissionBT(Node):
                     plan_clearance=float(msg.data[3]), plan_blocked=bool(msg.data[4]))
         self._plan_rx = time.monotonic()
 
+    def on_marker_pose(self, msg) -> None:
+        p, o = msg.pose.position, msg.pose.orientation
+        self.bb.set(marker_err=list(VL.marker_error_from_camera(p.x, p.y)),
+                    marker_yaw_err=VL.marker_heading_error(o.x, o.y, o.z, o.w))
+        self._marker_pose_rx = time.monotonic()
+
+    def on_marker_detected(self, msg) -> None:
+        self._marker_detected = bool(msg.data)
+
+    def check_camera(self) -> None:
+        """The visual landing is only possible if something (aruco_pose_estimator) publishes the marker detection."""
+        self.bb.set(camera_available=self.count_publishers(f'{self.ns}/aruco_estimated/detected') > 0)
+
     def on_offboard_vehicle_command(self, msg) -> None:
         """Forward GCS vehicle commands to PX4 (same pass-through as offboard_mission.py)."""
         self.bridge.publish_vehicle_command(
             msg.command, **{f'param{i}': getattr(msg, f'param{i}') for i in range(1, 8)})
+
+    # --- GCS commands ---------------------------------------------------------------------------
+    @staticmethod
+    def _check_command_ids() -> None:
+        """The pure logic has its own copy of the ids (so it can be tested without the interfaces): they must match."""
+        pairs = [(C.CMD_PAUSE_MISSION, GCSCommandMsg.GCS_CMD_PAUSE_MISSION), (C.CMD_RESUME_MISSION, GCSCommandMsg.GCS_CMD_RESUME_MISSION),
+                 (C.CMD_MOVE_RELATIVE, GCSCommandMsg.GCS_CMD_MOVE_RELATIVE), (C.CMD_CANCEL_MOVE, GCSCommandMsg.GCS_CMD_CANCEL_MOVE),
+                 (C.RESULT_IN_PROGRESS, GCSCommandAck.GCS_CMD_RESULT_IN_PROGRESS), (C.RESULT_CANCELLED, GCSCommandAck.GCS_CMD_RESULT_CANCELLED),
+                 (C.REASON_TIMEOUT, GCSCommandAck.GCS_CMD_REASON_TIMEOUT), (C.REASON_OBSTACLE, GCSCommandAck.GCS_CMD_REASON_OBSTACLE)]
+        mismatch = [(mine, theirs) for mine, theirs in pairs if mine != theirs]
+        if mismatch:
+            raise RuntimeError(f'bt/commands.py and the GCSCommand messages disagree: {mismatch}')
+
+    def _ack(self, command, result, reason=0, param2=0) -> GCSCommandAck:
+        msg = GCSCommandAck()
+        msg.timestamp = int(self.get_clock().now().nanoseconds // 1000)
+        msg.command, msg.result = int(command), int(result)
+        msg.result_param1, msg.result_param2 = int(reason), int(param2)
+        return msg
+
+    def publish_gcs_ack(self, command, result, reason=0, param2=0) -> None:
+        self.gcs_ack_publisher.publish(self._ack(command, result, reason, param2))
+
+    def publish_move_progress(self) -> None:
+        if self.bb.get('move_active'):
+            self.publish_gcs_ack(C.CMD_MOVE_RELATIVE, C.RESULT_IN_PROGRESS, int(self.bb.get('move_progress')),
+                                 int(round(self.bb.get('move_total') * 100.0)))
+
+    def handle_gcs_command(self, request, response):
+        cmd = request.request
+        ack = self.manual.handle(cmd.command, cmd.param1, cmd.param2, cmd.param3, cmd.param4)
+        self.get_logger().info(f'GCS command {cmd.command} ({cmd.param1:.1f}, {cmd.param2:.1f}, {cmd.param3:.1f}, '
+                               f'{cmd.param4:.1f}) -> result {ack.result} reason {ack.reason} param2 {ack.param2}')
+        response.reply = self._ack(cmd.command, ack.result, ack.reason, ack.param2)
+        return response
 
     # --- services -------------------------------------------------------------------------------
     def handle_start_stop(self, request, response):
@@ -223,11 +302,13 @@ class OffboardMissionBT(Node):
             return response
         if request.data:
             self.get_logger().info('Starting offboard mission.')
+            self.manual.on_start()                 # a start leaves the pause: the mission flies from where it is
             self.bb.set(start_requested=True)
         else:
             self.get_logger().info('Stopping offboard mission.')
             # Also clears a latched emergency so a new start is possible
             self.bb.set(start_requested=False, emergency=False)
+            self.manual.on_stop()
         response.success = True
         return response
 

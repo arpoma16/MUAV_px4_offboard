@@ -11,6 +11,8 @@ Pure python (no ROS). Names follow the spec (Spanish); everything is NED unless 
 import math
 import threading
 
+import py_trees
+
 from muav_px4_offboard.core.mission import Mission
 
 MODO_POSICION = 'POSICION'
@@ -22,6 +24,7 @@ class MissionBlackboard:
 
     def __init__(self, mission: Mission = None):
         self.lock = threading.RLock()
+        self._events = []
         self._mission = mission if mission is not None else Mission.default()
         self._data = {
             # --- control output (what the bridge streams) ---
@@ -61,6 +64,21 @@ class MissionBlackboard:
             'plan_vel': [0.0, 0.0],                 # [Vn, Ve] recommended while avoiding
             'plan_clearance': 999.0,
             'plan_blocked': False,
+            # --- GCS commands: pause / resume / relative move (see bt/manual_commands.py) ---
+            'phase': 'idle',                        # idle | takeoff | cycle | finish_hover | finish_land | hover
+            'manual': False,                        # paused or moved by a command: the manual branch holds/moves the vehicle
+            'hold_point': None,                     # [n, e, d] the manual branch holds; None = capture the current position
+            'move_active': False,
+            'move_target': [0.0, 0.0, 0.0],         # [n, e, d] of the relative move in progress
+            'move_speed': 0.0,                      # m/s
+            'move_total': 0.0,                      # m, length of the (limited) move
+            'move_progress': 0.0,                   # 0-100
+            'perception_fresh': False,              # obstacle metrics arrive: the path of a move can be checked
+            # --- visual landing (finish_action VISUAL_LANDING): the ArUco marker seen by the downward camera ---
+            'camera_available': False,              # somebody publishes aruco_estimated/detected
+            'marker_seen': False,                   # detected and its pose is fresh
+            'marker_err': [0.0, 0.0],               # [forward, right] error of the marker in the body frame (m)
+            'marker_yaw_err': 0.0,                  # vehicle-to-marker heading error (rad)
             # --- recovery when there is no path ---
             'recovery_attempts': 0,
             'recovery_last': -1e9,                  # now_fn time of the last no-path recovery step
@@ -73,6 +91,16 @@ class MissionBlackboard:
             'emergency': False,                     # latched when OFFBOARD is lost in flight
             'last_tick': 0.0,                       # wall time of the last behavior-tree tick
         }
+
+    # --- events for the GCS (acks of the commands whose result comes later) -----------------------
+    def push_event(self, event: dict) -> None:
+        with self.lock:
+            self._events.append(dict(event))
+
+    def pop_events(self) -> list:
+        with self.lock:
+            events, self._events = self._events, []
+            return events
 
     # --- generic access -------------------------------------------------------------------------
     def get(self, key):
@@ -119,3 +147,59 @@ class MissionBlackboard:
     def current_index(self, value: int) -> None:
         with self.lock:
             self._mission.index = int(value)
+
+
+# --- py_trees view (for py_trees_ros_viewer) ------------------------------------------------------
+# The viewer only lists the variables registered by the blackboard clients of the behaviours on the
+# visited path, and reads their values from the global py_trees blackboard. MissionBlackboard stays the
+# source of truth; these two helpers just expose it.
+
+class TrackedBlackboard:
+    """Proxy of MissionBlackboard that registers every key a behaviour touches in its py_trees client."""
+
+    _MISSION_KEYS = {'mission': ('waypoints', 'current_index'), 'waypoints': ('waypoints',),
+                     'current_index': ('current_index',)}
+
+    def __init__(self, bb: MissionBlackboard, client) -> None:
+        object.__setattr__(self, '_bb', bb)
+        object.__setattr__(self, '_client', client)
+        object.__setattr__(self, '_seen', set())
+
+    def _track(self, key: str, access) -> None:
+        if (key, access) not in self._seen:
+            self._seen.add((key, access))
+            self._client.register_key(key=key, access=access)
+
+    def get(self, key):
+        self._track(key, py_trees.common.Access.READ)
+        return self._bb.get(key)
+
+    def set(self, **kwargs) -> None:
+        for key in kwargs:
+            self._track(key, py_trees.common.Access.WRITE)
+        self._bb.set(**kwargs)
+
+    def __getattr__(self, name):
+        for key in self._MISSION_KEYS.get(name, ()):
+            self._track(key, py_trees.common.Access.READ)
+        return getattr(self._bb, name)
+
+    def __setattr__(self, name, value) -> None:
+        for key in self._MISSION_KEYS.get(name, ()):
+            self._track(key, py_trees.common.Access.WRITE)
+        setattr(self._bb, name, value)
+
+
+class BlackboardMirror:
+    """Copies MissionBlackboard into the global py_trees blackboard. Call sync() once per tick."""
+
+    def __init__(self, bb: MissionBlackboard, name: str = 'MissionBlackboard') -> None:
+        self._bb = bb
+        self._client = py_trees.blackboard.Client(name=name)
+        for key in bb.snapshot():
+            self._client.register_key(key=key, access=py_trees.common.Access.WRITE)
+        self.sync()
+
+    def sync(self) -> None:
+        for key, value in self._bb.snapshot().items():
+            self._client.set(key, value)

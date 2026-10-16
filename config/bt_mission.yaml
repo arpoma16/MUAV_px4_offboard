@@ -21,6 +21,8 @@
     hysteresis: 1.0             # [m] margen extra antes de soltar la evasión
     cruise_vel_xy: 5.0          # [m/s] tope de velocidad horizontal navegando
     evasion_vel_max: 2.5        # [m/s] tope de velocidad horizontal al esquivar (menor que cruise_vel_xy)
+    evasion_face_velocity: true # al esquivar, el yaw apunta hacia donde se mueve (los conos miran por los ejes del cuerpo)
+    evasion_yaw_min_speed: 0.5  # [m/s] por debajo de esto se mantiene el yaw
     evasion_vel_lat: 1.5        # [m/s] velocidad lateral al esquivar
     evasion_vz_kp: 0.8          # [1/s] ganancia de mantenimiento de altura al esquivar
     evasion_vz_max: 1.0         # [m/s]
@@ -31,6 +33,25 @@
     retreat_vel_max: 0.6        # [m/s] tope de velocidad al alejarse del obstáculo (emergencia)
     retreat_vel_min: 0.15       # [m/s] mínimo, para asegurar que sale de la zona de emergencia
     retreat_kp: 0.5             # [1/s] velocidad por cada metro que falta para liberar la emergencia
+    # --- comandos de la GCS: pausar / reanudar / mover relativo (servicio <ns>/offboard/gcs_command) ---
+    move_default_speed: 2.0     # [m/s] velocidad del movimiento si el comando no la da (tope: cruise_vel_xy)
+    move_max_distance: 20.0     # [m] por eje en un movimiento
+    move_min_distance: 0.3      # [m] un movimiento menor (o que los obstáculos acorten por debajo de esto) se rechaza
+    move_margin: 2.0            # [m] el movimiento se recorta para parar a esta distancia del obstáculo más cercano
+    move_min_altitude: 2.0      # [m] AGL: un movimiento no puede bajar el dron por debajo de esto
+    move_timeout_slack: 10.0    # [s] se suma al doble de la duración esperada antes de dar el movimiento por fallido
+    move_require_perception: true   # sin datos de obstáculos frescos se rechaza el movimiento (no se puede verificar el camino)
+    # --- finish_action 5 (aterrizaje visual con la cámara hacia abajo); misma ley de control que vision/vision_landing.py ---
+    visual_descent_speed: 0.5   # [m/s] descenso mientras se centra sobre el marcador
+    visual_xy_kp: 0.8           # [1/s] error del marcador (m) -> velocidad horizontal (m/s)
+    visual_max_xy_speed: 1.0    # [m/s]
+    visual_centered_tolerance: 0.15   # [m] error horizontal que se considera centrado
+    visual_land_height: 0.6     # [m] AGL: por debajo de esto y centrado, NAV_LAND
+    visual_yaw_kp: 1.0          # [rad/rad] adelanto de yaw por error de rumbo del marcador
+    visual_max_yaw_lead: 0.5    # [rad]
+    visual_marker_timeout: 3.0  # [s] una pose del marcador más vieja que esto cuenta como perdida
+    visual_search_time: 10.0    # [s] en hover sobre el último waypoint esperando ver el marcador; luego aterriza ahí
+    visual_lost_timeout: 15.0   # [s] marcador perdido durante el descenso: hover y espera; luego aterriza ahí
     takeoff_height: 10.0        # [m] altura de despegue (AGL)
     takeoff_tolerance: 0.5      # [m]
     landing_height: 5.0         # [m] punto de espera sobre home antes de aterrizar
@@ -65,7 +86,11 @@
     cone_hit_gain: 0.1          # idem por mensaje de conos (a 10 Hz: +1 por segundo de detección)
     cone_arc_enable: true       # cada cono horizontal marca un arco (no un punto): no sabe dónde está el obstáculo dentro del cono
     cone_half_hfov: 0.2618      # [rad] semiángulo horizontal del cono (sim: ±15°)
-    cone_sigma_fraction: 0.5    # sigma de la campana gaussiana como fracción del semiángulo (borde = 13 % del centro)
+    cone_arc_shape: arc         # arc = círculo de radio d (conservador, mejor entre postes) | flat = segmento plano a profundidad d (mejor en paredes)
+    cone_arc_extent: 2.0        # hasta dónde llega el arco, en semiángulos del cono (2 = el doble: hay probabilidad fuera del cono)
+    cone_sigma_fraction: 0.75   # sigma de la campana como fracción del semiángulo (borde del cono = 41 % del centro)
+    map_debug: true             # una línea por periodo con cómo se mueve la ventana y cuánto de lo medido ya estaba en el mapa
+    map_debug_period: 1.0       # [s]
     cone_confidence: 0.6        # [0-1] los conos pesan menos que el lidar (se olvidan antes)
     map_publish_hz: 10.0        # [Hz] topic del mapa (lo consume el planificador local y RViz)
 
@@ -75,6 +100,8 @@
     planner_w_goal: 1.0         # peso del progreso hacia el waypoint
     planner_w_clear: 0.6        # peso de la holgura a los obstáculos
     planner_w_smooth: 0.3       # peso de no cambiar de rumbo bruscamente
+    planner_side_deadband: 1.0  # [m] un arco que termina a menos de esto de la línea a la meta no cuenta como "lado"
+    planner_side_lock_time: 0.0 # [s] tras esquivar, se mantiene el lado elegido (prohibe el contrario); 0 = desactivado (sin beneficio medido)
     planner_n_omega: 13         # arcos por velocidad (impar: incluye el recto)
     planner_margin: 2.0         # [m] holgura que mantienen los arcos (mayor que la zona de emergencia, d_seguridad)
     planner_a_max: 2.0          # [m/s^2] límite de cambio de velocidad y de aceleración lateral (PX4 MPC_ACC_HOR = 3.0)
@@ -86,6 +113,8 @@
     flown_path_hz: 5.0
     goal_timeout: 1.0           # [s] meta o mapa más viejos que esto: el planificador no publica
     map_timeout: 1.0
+    debug_goal_reach: 1.0       # [m] la meta de prueba (RViz, 2D Goal Pose) termina al llegar a menos de esto
+    debug_goal_timeout: 120.0   # [s] ...o pasado este tiempo
     stuck_window: 15.0          # [s] esquivando sin acercarse a la meta -> sin camino (mínimo local)
     stuck_min_gain: 0.5         # [m] acercamiento que reinicia ese reloj
     plan_timeout: 0.5           # [s] (BT) un resultado del planificador más viejo que esto no se usa

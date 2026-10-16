@@ -13,9 +13,12 @@ from dataclasses import dataclass
 import py_trees
 from py_trees.common import Status
 
-from muav_px4_offboard.bt.blackboard import MODO_POSICION, MODO_VELOCIDAD
+from muav_px4_offboard.bt.blackboard import MODO_POSICION, MODO_VELOCIDAD, TrackedBlackboard
+from muav_px4_offboard.bt.commands import (
+    REASON_OBSTACLE, REASON_TIMEOUT, RESULT_ACCEPTED, RESULT_FAILED, finish_move)
 from muav_px4_offboard.core.local_planner import STATUS_AVOID, STATUS_NO_PATH
-from muav_px4_offboard.core.mission import Mission
+from muav_px4_offboard.core import visual_landing as VL
+from muav_px4_offboard.core.mission import FinishAction, Mission
 
 
 @dataclass
@@ -27,6 +30,8 @@ class BTParams:
     cruise_vel_xy: float = 5.0       # m/s, horizontal speed cap while navigating
     evasion_vel_lat: float = 1.5     # m/s, lateral speed while avoiding (reactive fallback)
     evasion_vel_max: float = 2.5     # m/s, horizontal speed cap while avoiding (below the cruise speed)
+    evasion_face_velocity: bool = True   # while avoiding, yaw towards the direction of travel (the cones look where it goes)
+    evasion_yaw_min_speed: float = 0.5   # m/s, below this the yaw is kept (the direction is not reliable)
     evasion_vz_kp: float = 0.8       # 1/s, altitude hold gain while avoiding
     evasion_vz_max: float = 1.0      # m/s
     retreat_vel_max: float = 0.6     # m/s, top speed of the emergency back-off
@@ -36,6 +41,23 @@ class BTParams:
     recovery_backup_time: float = 2.0    # s backing up along the heading
     recovery_max_attempts: int = 3       # wait+backup rounds before aborting the mission (fly home)
     recovery_reset_time: float = 30.0    # s without needing a recovery before the attempts are forgotten
+    move_default_speed: float = 2.0      # m/s of a GCS relative move that does not give a speed (cruise_vel_xy caps it)
+    move_max_distance: float = 20.0      # m per axis of one relative move
+    move_min_distance: float = 0.3       # m, a smaller move (or one the obstacles shorten below this) is rejected
+    move_margin: float = 2.0             # m, a move is shortened to stop this far from the closest obstacle (> d_seguridad)
+    move_min_altitude: float = 2.0       # m AGL, a move cannot take the vehicle lower than this
+    move_timeout_slack: float = 10.0     # s added to twice the expected duration before a move is given up
+    move_require_perception: bool = True # without fresh obstacle data a move is refused: its path cannot be checked
+    visual_descent_speed: float = 0.5    # m/s, descent while centering over the ArUco marker (finish_action 5)
+    visual_xy_kp: float = 0.8            # 1/s, marker error -> horizontal velocity
+    visual_max_xy_speed: float = 1.0     # m/s
+    visual_centered_tolerance: float = 0.15   # m, horizontal error considered centered
+    visual_land_height: float = 0.6      # m AGL, final NAV_LAND once below this and centered
+    visual_yaw_kp: float = 1.0           # rad of yaw lead per rad of marker heading error
+    visual_max_yaw_lead: float = 0.5     # rad
+    visual_marker_timeout: float = 3.0   # s, a marker pose older than this counts as lost
+    visual_search_time: float = 10.0     # s hovering at the last waypoint waiting to see the marker
+    visual_lost_timeout: float = 15.0    # s hovering with the marker lost during the descent
     takeoff_height: float = 10.0     # m AGL
     takeoff_tolerance: float = 0.5   # m
     landing_height: float = 5.0      # m AGL, hold point above home before commanding land
@@ -64,7 +86,8 @@ def direction_distance(bb, direction):
 class _Node(py_trees.behaviour.Behaviour):
     def __init__(self, name, bb, params, logger=None):
         super().__init__(name)
-        self.bb = bb
+        # Proxy: registers the keys this node touches so py_trees_ros_viewer lists them on the node
+        self.bb = TrackedBlackboard(bb, self.attach_blackboard_client(name=name))
         self.p = params
         self._logger = logger
 
@@ -79,14 +102,25 @@ class _Node(py_trees.behaviour.Behaviour):
 
 # ---------------------------------------------------------------------------------------- conditions
 class ConditionQuedanWaypoints(_Node):
-    """SUCCESS if current_index < len(waypoints), updating pos_target to that waypoint."""
+    """SUCCESS if current_index < len(waypoints), updating pos_target to that waypoint.
+
+    With the finish action CONTINUE_UNTIL_STOP the mission starts over from the first waypoint instead of ending,
+    and a stop request ends it at once (wherever the vehicle is), not at the end of the lap."""
 
     def update(self):
         with self.bb.lock:
             waypoints = self.bb.waypoints
             index = self.bb.current_index
+            endless = self.bb.mission.finish_action == FinishAction.CONTINUE_UNTIL_STOP
+            if endless and not self.bb.get('start_requested'):
+                return Status.FAILURE                      # stopped: ActionFinMision hovers where it is
+            self.bb.set(phase='cycle')
             if index >= len(waypoints):
-                return Status.FAILURE
+                if endless:
+                    self._info("Mission finished: starting over (finish action: continue until stop)")
+                    self.bb.current_index = index = 0
+                else:
+                    return Status.FAILURE
             self.bb.set(pos_target=waypoints[index])
         return Status.SUCCESS
 
@@ -302,7 +336,8 @@ class ActionRecuperacionSinCamino(_Node):
 
 
 class ActionEvasionLocal(_Node):
-    """Local avoidance. Writes a velocity setpoint and switches the control mode to VELOCIDAD.
+    """Local avoidance. Writes a velocity setpoint and switches the control mode to VELOCIDAD, with the yaw
+    towards the direction of travel (``evasion_face_velocity``) so the distance cones see where it is going.
 
     With a fresh result from the local planner it follows the planned velocity (computed over the
     remembered 3D map). Without it, it falls back to a simple reactive vector: the forward component
@@ -348,9 +383,16 @@ class ActionEvasionLocal(_Node):
 
         mission = self.bb.mission
         pos = self.bb.get('pos_current')
-        self.bb.set(modo_control=MODO_VELOCIDAD, vel_target=[v_n, v_e, v_d],
-                    yaw_target=mission.heading((pos[0], pos[1])) if self.bb.current_index < len(mission) else math.nan,
-                    control_heading=mission.controls_heading(), is_hovering=False, setpoint_enabled=True)
+        yaw = mission.heading((pos[0], pos[1])) if self.bb.current_index < len(mission) else math.nan
+        control_heading = mission.controls_heading()
+        if self.p.evasion_face_velocity:
+            # The distance cones only look along the four body axes (+-15 deg): facing the goal while sidestepping
+            # leaves the direction of travel in a blind wedge and the obstacle is seen when it is too close.
+            control_heading = True
+            yaw = math.atan2(v_e, v_n) if math.hypot(v_n, v_e) >= self.p.evasion_yaw_min_speed \
+                else self.bb.get('heading_current')
+        self.bb.set(modo_control=MODO_VELOCIDAD, vel_target=[v_n, v_e, v_d], yaw_target=yaw,
+                    control_heading=control_heading, is_hovering=False, setpoint_enabled=True)
         return Status.RUNNING
 
 
@@ -401,7 +443,13 @@ class ActionAvanzarWP(_Node):
 
 
 class ActionDespegue(_Node):
-    """Engage OFFBOARD, arm and climb to the takeoff height. SUCCESS when reached."""
+    """Engage OFFBOARD, arm and climb to the takeoff height. SUCCESS when reached.
+
+    If the vehicle is already flying (``in_flight``: a previous mission ended in a hover, or it was left hovering)
+    and armed, there is no takeoff: it holds where it is and the new mission starts from there. The takeoff would
+    send it to (0, 0), first down to 1 m. (A flying vehicle that left OFFBOARD never gets here: the emergency
+    branch of the tree has priority over the mission.)
+    """
 
     def __init__(self, name, bb, params, commands, logger=None):
         super().__init__(name, bb, params, logger)
@@ -410,8 +458,22 @@ class ActionDespegue(_Node):
 
     def initialise(self):
         self._tick = 0
+        self._resume = bool(self.bb.get('in_flight') and self.bb.get('armed'))
+        self._hold = list(self.bb.get('pos_current'))
+        self.bb.set(phase='cycle' if self._resume else 'takeoff')
+        if self._resume:
+            self._info("Already flying: skipping the takeoff, the mission starts from here")
+
+    def _resume_flight(self):
+        """Hold the current position; done as soon as OFFBOARD is active."""
+        self._tick += 1
+        self.bb.set(modo_control=MODO_POSICION, pos_target=self._hold, vel_xy_limit=self.p.cruise_vel_xy,
+                    control_heading=False, is_hovering=False, setpoint_enabled=True)
+        return Status.SUCCESS if self.bb.get('offboard_active') else Status.RUNNING
 
     def update(self):
+        if self._resume:
+            return self._resume_flight()
         t = self._tick
         if t == self.p.engage_tick:
             self._info("Engaging offboard mode and arming the vehicle")
@@ -430,7 +492,7 @@ class ActionDespegue(_Node):
 
         if t > self.p.arm_tick + 9 and self.bb.get('pos_current')[2] < -self.p.takeoff_height + self.p.takeoff_tolerance:
             self._info("Takeoff completed")
-            self.bb.set(in_flight=True)
+            self.bb.set(in_flight=True, phase='cycle')
             return Status.SUCCESS
         return Status.RUNNING
 
@@ -450,13 +512,206 @@ class ActionAterrizar(_Node):
                         control_heading=False, is_hovering=False, setpoint_enabled=True)
             return Status.RUNNING
         self._info("Landing...")
-        self.bb.set(in_flight=False, setpoint_enabled=False, start_requested=False)
+        self.bb.set(in_flight=False, setpoint_enabled=False, start_requested=False, phase='idle', manual=False,
+                    hold_point=None)
         if self.bb.get('aborting'):   # the mission was replaced by "fly home": give the original one back
             self.bb.mission = self.bb.get('mission_backup')
             self.bb.set(aborting=False, mission_backup=None, recovery_attempts=0)
         self.bb.current_index = 0
         self._commands.land()
         return Status.SUCCESS
+
+
+class ActionFinMision(_Node):
+    """What to do when the waypoints are done, as the mission's ``finish_action`` says.
+
+    HOVER hold the last waypoint until a stop is requested | GO_HOME return home and land (ActionAterrizar) |
+    AUTO_LANDING land where it is | GO_TO_FIRST_WAYPOINT fly back to waypoint 0 and hover | CONTINUE_UNTIL_STOP
+    (only reached once stopped) hover where it is | VISUAL_LANDING descend centered on the ArUco marker seen by the
+    downward camera, falling back to AUTO_LANDING when there is no camera, the marker is never found or stays lost.
+
+    A hover ends with SUCCESS when ``start_requested`` goes false, or when a new mission is loaded (then, as the vehicle
+    is flying, the next one starts from here without taking off); the setpoint keeps being streamed, so the vehicle stays
+    where it is. The other actions send ``land`` and stop the setpoints.
+    """
+
+    SEARCH, DESCEND = 'search', 'descend'
+
+    def __init__(self, name, bb, params, commands, now_fn=time.monotonic, logger=None):
+        super().__init__(name, bb, params, logger)
+        self._commands = commands
+        self._now = now_fn
+        self._home = ActionAterrizar(f'{name}.home', bb, params, commands, logger)   # the GO_HOME behavior, reused
+
+    def initialise(self):
+        mission = self.bb.mission
+        self._mission = mission
+        self._action = FinishAction(mission.finish_action)
+        self._t0 = self._now()
+        self._reached = False
+        self._phase = self.SEARCH
+        self._lost_since = None
+        pos = self.bb.get('pos_current')
+        if self._action in (FinishAction.HOVER, FinishAction.VISUAL_LANDING, FinishAction.AUTO_LANDING):
+            self._hold = list(mission.waypoints[-1])
+        elif self._action == FinishAction.GO_TO_FIRST_WAYPOINT:
+            self._hold = list(mission.waypoints[0])
+        else:                                                      # CONTINUE_UNTIL_STOP (stopped): where it is
+            self._hold = list(pos)
+        self._info(f"Mission finished: {self._action.name}")
+        hovers = self._action in (FinishAction.HOVER, FinishAction.GO_TO_FIRST_WAYPOINT, FinishAction.CONTINUE_UNTIL_STOP)
+        self.bb.set(phase='finish_hover' if hovers else 'finish_land')
+        self._home.initialise()
+
+    def _hold_position(self):
+        self.bb.set(modo_control=MODO_POSICION, pos_target=self._hold, vel_xy_limit=self.p.cruise_vel_xy,
+                    control_heading=False, is_hovering=False, setpoint_enabled=True)
+
+    def _land_here(self, reason=None):
+        if reason:
+            self._warn(reason)
+        self._info("Landing...")
+        self.bb.set(in_flight=False, setpoint_enabled=False, start_requested=False, phase='idle', manual=False,
+                    hold_point=None)
+        self.bb.current_index = 0
+        self._commands.land()
+        return Status.SUCCESS
+
+    def update(self):
+        action = self._action
+        if action == FinishAction.GO_HOME:
+            return self._home.update()
+        if action == FinishAction.AUTO_LANDING:
+            return self._land_here()
+        if action == FinishAction.VISUAL_LANDING:
+            return self._visual_landing()
+
+        # HOVER, GO_TO_FIRST_WAYPOINT and CONTINUE_UNTIL_STOP (stopped) hold a point until the stop is requested
+        if self.bb.mission is not self._mission:
+            self._info("A new mission was loaded: leaving the hover to fly it")
+            self.bb.set(phase='hover')
+            return Status.SUCCESS                  # the tree starts over and (already flying) goes straight to it
+        self._hold_position()
+        if action == FinishAction.GO_TO_FIRST_WAYPOINT and not self._reached:
+            if math.dist(self.bb.get('pos_current'), self._hold) < self.p.acceptance_radius:
+                self._reached = True
+                self._info("Back at the first waypoint, hovering")
+        if not self.bb.get('start_requested'):
+            self.bb.current_index = 0
+            self.bb.set(phase='hover')
+            return Status.SUCCESS
+        return Status.RUNNING
+
+    # --- finish action 5 ------------------------------------------------------------------------
+    def _visual_landing(self):
+        if not self.bb.get('camera_available'):
+            return self._land_here("Visual landing needs a downward camera publishing aruco_estimated/detected and "
+                                   "there is none: landing at the last waypoint instead")
+        now = self._now()
+        seen = self.bb.get('marker_seen')
+        if self._phase == self.SEARCH:
+            self._hold_position()
+            if seen:
+                self._info("Marker found, descending over it")
+                self._phase = self.DESCEND
+            elif now - self._t0 > self.p.visual_search_time:
+                return self._land_here(f"Visual landing: marker not found in {self.p.visual_search_time:.0f} s, "
+                                       f"landing at the last waypoint instead")
+            return Status.RUNNING
+
+        heading = self.bb.get('heading_current')
+        if not seen:                                               # lost: hover and wait, do not guess
+            if self._lost_since is None:
+                self._lost_since = now
+                self._warn("Visual landing: marker lost, hovering")
+            if now - self._lost_since > self.p.visual_lost_timeout:
+                return self._land_here(f"Visual landing: marker lost for {self.p.visual_lost_timeout:.0f} s, landing here")
+            self.bb.set(modo_control=MODO_VELOCIDAD, vel_target=[0.0, 0.0, 0.0], control_heading=False,
+                        is_hovering=False, setpoint_enabled=True)
+            return Status.RUNNING
+        self._lost_since = None
+
+        err_forward, err_right = self.bb.get('marker_err')
+        cmd = VL.descent_command(
+            err_forward, err_right, self.bb.get('marker_yaw_err'), heading, -self.bb.get('pos_current')[2],
+            VL.VisualLandingParams(
+                descent_speed=self.p.visual_descent_speed, xy_kp=self.p.visual_xy_kp,
+                max_xy_speed=self.p.visual_max_xy_speed, centered_tolerance=self.p.visual_centered_tolerance,
+                land_height=self.p.visual_land_height, yaw_kp=self.p.visual_yaw_kp,
+                max_yaw_lead=self.p.visual_max_yaw_lead))
+        if cmd.land_now:
+            return self._land_here("Visual landing: centered and low enough")
+        self.bb.set(modo_control=MODO_VELOCIDAD, vel_target=list(cmd.vel_ned), yaw_target=cmd.yaw,
+                    control_heading=True, is_hovering=False, setpoint_enabled=True)
+        return Status.RUNNING
+
+
+# ------------------------------------------------------------------------- GCS commands (manual branch)
+class ConditionModoManual(_Node):
+    """SUCCESS while a GCS command holds the vehicle (paused) or moves it (see manual_commands.py)."""
+
+    def update(self):
+        return Status.SUCCESS if self.bb.get('manual') else Status.FAILURE
+
+
+class ConditionMovimientoActivo(_Node):
+    """SUCCESS while a relative move is in progress."""
+
+    def update(self):
+        return Status.SUCCESS if self.bb.get('move_active') else Status.FAILURE
+
+
+class ActionMantenerPosicion(_Node):
+    """Hold ``hold_point`` (the position where the pause / the move ended; captured on the first tick if unset)."""
+
+    def update(self):
+        point = self.bb.get('hold_point')
+        if point is None:
+            point = list(self.bb.get('pos_current'))
+            self.bb.set(hold_point=point)
+        self.bb.set(modo_control=MODO_POSICION, pos_target=point, vel_xy_limit=self.p.cruise_vel_xy,
+                    control_heading=False, is_hovering=False, setpoint_enabled=True)
+        return Status.RUNNING
+
+
+class ActionAbortarMovimiento(_Node):
+    """An obstacle is inside the emergency zone: give up the move (FAILED, obstacle) and hold wherever the back-off ends."""
+
+    def update(self):
+        if self.bb.get('move_active'):
+            self._warn("Relative move aborted: an obstacle is too close")
+            finish_move(self.bb, RESULT_FAILED, REASON_OBSTACLE)
+        self.bb.set(hold_point=None)                       # re-captured after the back-off, not the point we were at
+        return Status.SUCCESS
+
+
+class ActionMoverRelativo(_Node):
+    """Fly to ``move_target`` (a GCS relative move, already limited to what is safe). SUCCESS when it ends."""
+
+    def __init__(self, name, bb, params, now_fn=time.monotonic, logger=None):
+        super().__init__(name, bb, params, logger)
+        self._now = now_fn
+
+    def initialise(self):
+        self._t0 = self._now()
+
+    def update(self):
+        target = self.bb.get('move_target')
+        speed = self.bb.get('move_speed')
+        total = max(self.bb.get('move_total'), 1e-6)
+        dist = math.dist(self.bb.get('pos_current'), target)
+        self.bb.set(modo_control=MODO_POSICION, pos_target=target, vel_xy_limit=speed, control_heading=False,
+                    is_hovering=False, setpoint_enabled=True,
+                    move_progress=100.0 * max(0.0, min(1.0, 1.0 - dist / total)))
+        if dist < self.p.acceptance_radius:
+            self._info("Relative move done")
+            finish_move(self.bb, RESULT_ACCEPTED, progress=100, hold=target)
+            return Status.SUCCESS
+        if self._now() - self._t0 > 2.0 * total / max(speed, 0.1) + self.p.move_timeout_slack:
+            self._warn("Relative move timed out")
+            finish_move(self.bb, RESULT_FAILED, REASON_TIMEOUT)
+            return Status.SUCCESS
+        return Status.RUNNING
 
 
 class ActionRetornoEmergencia(_Node):

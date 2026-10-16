@@ -25,6 +25,8 @@
   <depend>python3-scipy</depend>
   <depend>std_srvs</depend>
   <depend>py_trees</depend>
+  <depend>py_trees_ros</depend>
+  <exec_depend>py_trees_ros_viewer</exec_depend>
 
   <export>
     <build_type>ament_python</build_type>

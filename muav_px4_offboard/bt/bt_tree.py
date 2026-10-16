@@ -4,6 +4,12 @@
     ├─ Sequence "EmergenciaModo"
     │   ├─ ConditionOffboardPerdido
     │   └─ ActionRetornoEmergencia
+    ├─ Sequence "ComandoManual"                      (GCS pause / relative move; preempts the mission, which resumes after)
+    │   ├─ ConditionModoManual
+    │   └─ Selector "ManualSeguro"
+    │       ├─ Sequence "EmergenciaManual":  ConditionEmergencia -> ActionAbortarMovimiento -> ActionHoverEmergencia
+    │       ├─ Sequence "Mover":             ConditionMovimientoActivo -> ActionMoverRelativo
+    │       └─ ActionMantenerPosicion
     └─ Sequence "MisionCompleta"                      (memory: runs the phases in order)
         ├─ ConditionMisionIniciada
         ├─ ActionDespegue
@@ -16,7 +22,7 @@
         │       │   ├─ Sequence "EsquivaLocal": ConditionObstaculoInRuta -> ActionEvasionLocal
         │       │   └─ ActionNavegarWPActual
         │       └─ ActionAvanzarWP
-        └─ ActionAterrizar
+        └─ ActionFinMision                              <- finish_action: hover / go home / land / ... / visual landing
 """
 
 import time
@@ -24,10 +30,11 @@ import time
 import py_trees
 
 from muav_px4_offboard.bt.bt_nodes import (
-    ActionAterrizar, ActionAvanzarWP, ActionDespegue, ActionEvasionLocal, ActionHoverEmergencia,
+    ActionAbortarMovimiento, ActionAvanzarWP, ActionDespegue, ActionEvasionLocal, ActionFinMision,
+    ActionHoverEmergencia, ActionMantenerPosicion, ActionMoverRelativo,
     ActionNavegarWPActual, ActionRecuperacionSinCamino, ActionRetornoEmergencia, BTParams,
-    ConditionEmergencia, ConditionMisionIniciada, ConditionObstaculoInRuta, ConditionOffboardPerdido,
-    ConditionQuedanWaypoints, ConditionSinCamino)
+    ConditionEmergencia, ConditionMisionIniciada, ConditionModoManual, ConditionMovimientoActivo,
+    ConditionObstaculoInRuta, ConditionOffboardPerdido, ConditionQuedanWaypoints, ConditionSinCamino)
 
 
 def build_mission_tree(bb, commands, params: BTParams = None, now_fn=time.monotonic, logger=None):
@@ -69,7 +76,26 @@ def build_mission_tree(bb, commands, params: BTParams = None, now_fn=time.monoto
         ConditionMisionIniciada('ConditionMisionIniciada', bb, p, logger),
         ActionDespegue('ActionDespegue', bb, p, commands, logger),
         ciclo_hasta_fin,
-        ActionAterrizar('ActionAterrizar', bb, p, commands, logger),
+        ActionFinMision('ActionFinMision', bb, p, commands, now_fn, logger),
+    ])
+
+    # GCS commands (pause / relative move): they hold the vehicle or fly it to a point, and are NOT detoured around
+    # obstacles: the move was already shortened to what is safe, and one that finds an obstacle inside the emergency
+    # zone is aborted (the vehicle backs off and holds)
+    comando_manual = composites.Sequence(name='ComandoManual', memory=False, children=[
+        ConditionModoManual('ConditionModoManual', bb, p, logger),
+        composites.Selector(name='ManualSeguro', memory=False, children=[
+            composites.Sequence(name='EmergenciaManual', memory=False, children=[
+                ConditionEmergencia('ConditionEmergenciaManual', bb, p, logger),
+                ActionAbortarMovimiento('ActionAbortarMovimiento', bb, p, logger),
+                ActionHoverEmergencia('ActionHoverEmergenciaManual', bb, p, logger),
+            ]),
+            composites.Sequence(name='Mover', memory=False, children=[
+                ConditionMovimientoActivo('ConditionMovimientoActivo', bb, p, logger),
+                ActionMoverRelativo('ActionMoverRelativo', bb, p, now_fn, logger),
+            ]),
+            ActionMantenerPosicion('ActionMantenerPosicion', bb, p, logger),
+        ]),
     ])
 
     root = composites.Selector(name='Raiz', memory=False, children=[
@@ -77,6 +103,7 @@ def build_mission_tree(bb, commands, params: BTParams = None, now_fn=time.monoto
             ConditionOffboardPerdido('ConditionOffboardPerdido', bb, p, logger),
             ActionRetornoEmergencia('ActionRetornoEmergencia', bb, p, logger),
         ]),
+        comando_manual,
         mision,
     ])
     return py_trees.trees.BehaviourTree(root)
