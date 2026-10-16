@@ -35,3 +35,47 @@ Pendiente de probar (parámetros `CP_*` de PX4, p. ej. `CP_DIST`).
 - Mínimos locales grandes (pared que rodea al dron): solo se detectan (`stuck_window`), no se resuelven;
   haría falta un planificador global.
 - La vuelta a home tras abortar vuela en línea recta con evasión, sin planificar un camino de salida.
+
+## Plan sacado de la revisión de Nav2 (docs/nav2_reference.md)
+
+Hecho:
+- Ítem 1, medir: `test/test_avoidance_loop.py` simula conos -> mapa -> planificador -> emergencia contra paredes.
+- Ítem 2, anti-inversión de lado: implementado (`side_lock_time`) pero APAGADO: el banco no mostró beneficio y puede
+  preferir huir antes que cambiar de lado. La causa real de las horquillas eran las cuñas ciegas entre los conos:
+  se arregló con `evasion_face_velocity` (el yaw apunta hacia donde se mueve al esquivar).
+
+Pendiente (por prioridad):
+- Raytracing / limpieza del mapa (un cono que lee `d` implica espacio libre hasta `d`).
+- Con paredes de 20-24 m todavía hay roces de 0,4-1,2 m y alguna emergencia en el banco: revisar.
+- Camino de referencia persistente + planificador global lento, replanificación por eventos.
+- Suavizado de la salida (promedio ponderado o filtro) y costo gradual de la holgura.
+- Emergencia como monitor de colisión separado, con zonas que dependan de la velocidad.
+- Validar `evasion_face_velocity` en vuelo real: PX4 limita la velocidad de giro del yaw (el banco usa 1 rad/s).
+
+## finish_action (Mission.msg) en el BT
+
+Hecho: 0 hover, 1 volver a home y aterrizar, 2 aterrizar en el último waypoint, 3 volver al waypoint 0 y hover,
+4 repetir hasta detener (el stop hace hover donde esté), 5 aterrizaje visual con caída a 2 si no hay cámara,
+no se ve el marcador (`visual_search_time`) o se pierde (`visual_lost_timeout`). Valor por defecto del mensaje: 1.
+
+Pendiente / a tener en cuenta:
+- Hay que recompilar `muav_gcs_interfaces` (y lo que dependa de ella) para que el default 1 del mensaje exista;
+  hasta entonces un cliente que no lo setea manda 0 = hover.
+- Tras un hover (0, 3 o 4) un nuevo `start_stop true` pasa por `ActionDespegue`, que sube a `takeoff_height` sobre
+  (0, 0): el dron vuelve sobre home antes de empezar. Un reinicio "en el aire" desde donde está no existe todavía.
+- Un `stop` a mitad de vuelo solo se atiende en el modo 4; en los demás el árbol (Sequence con memoria) sigue la misión.
+- Aterrizaje visual: `vision_landing.py` es un nodo de prueba autónomo (arma, sube y desciende solo, y publica sus propios
+  setpoints): no se puede correr a la vez que el BT. El BT reutiliza su ley de control (`core/visual_landing.py`) y lee
+  `aruco_estimated/{pose,detected}`; hay que lanzar `aruco_detector` y `aruco_pose_estimator` aparte. Supone cámara hacia
+  abajo, o un gimbal apuntando abajo y alineado con el cuerpo (`camera_roll_offset` de vision_landing no está portado).
+- Sin validar en simulación ni en vuelo: el aterrizaje visual y el pose del marcador (signos de error y de yaw).
+
+## Comandos de la GCS: pausar / reanudar / mover (docs/gcs_commands.md)
+
+Hecho: servicio `<ns>/offboard/gcs_command`, acks en `<ns>/offboard/out/gcs_command_ack`, rama `ComandoManual` del árbol.
+Pendiente:
+- Recompilar `muav_gcs_interfaces` (IDs 32-35 y motivos del ack nuevos) y `muav_px4_offboard`.
+- Comprobar el trayecto exacto con el mapa del planificador local en vez de los sectores de 90°.
+- El punto de pausa es la posición del primer tick: con velocidad alta el dron la sobrepasa un poco al frenar.
+- Un movimiento absoluto (por ejemplo con el 2D Goal Pose de RViz) reutilizaría esta misma rama.
+- Sin validar en simulación.
