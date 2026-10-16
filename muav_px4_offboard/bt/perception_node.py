@@ -11,6 +11,8 @@ Sources (parameter ``source``):
 
 Visualization (only while somebody subscribes, see rviz/local_map.rviz):
   ``<ns>/bt/local_map``          PointCloud2 (odom frame): the occupied cells of the 3D memory, x y z intensity=confidence
+  ``<ns>/bt/local_map_grid``     nav_msgs/OccupancyGrid: top-down slice of the 3D map as the planner has it (the window,
+                                 confidence 0-100 of max_confidence, window border = 3); see ``map_debug``
   ``<ns>/bt/clear_map``          std_srvs/Trigger: forget every remembered obstacle
   ``<ns>/bt/local_map_markers``  MarkerArray: d_seguridad sphere and one line per direction up to the closest obstacle
 
@@ -34,6 +36,7 @@ from rclpy.duration import Duration
 from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
+from nav_msgs.msg import OccupancyGrid
 from sensor_msgs.msg import PointCloud2, PointField
 from sensor_msgs_py import point_cloud2
 from std_msgs.msg import ColorRGBA, Float32MultiArray
@@ -86,7 +89,11 @@ class PerceptionNode(Node):
         self.declare_parameter('cone_hit_gain', 0.1)           # same, per cone message
         self.declare_parameter('cone_arc_enable', True)        # mark an arc across each horizontal cone, not a point
         self.declare_parameter('cone_half_hfov', 0.2618)       # [rad] horizontal half angle of a cone (sim: +-15 deg)
-        self.declare_parameter('cone_sigma_fraction', 0.5)     # Gaussian sigma as a fraction of the half angle
+        self.declare_parameter('cone_arc_shape', 'arc')        # 'arc' (circle, conservative) | 'flat' (segment, wall-like)
+        self.declare_parameter('cone_arc_extent', 2.0)         # how far the arc goes, in half angles of the cone
+        self.declare_parameter('cone_sigma_fraction', 0.75)    # Gaussian sigma as a fraction of the half angle
+        self.declare_parameter('map_debug', True)              # log, every map_debug_period, how the map moves and is re-seen
+        self.declare_parameter('map_debug_period', 1.0)        # [s]
         self.declare_parameter('cone_confidence', 0.6)         # cone hits are weaker than lidar hits (they fade sooner)
         self.declare_parameter('lidar_topic', f'{self.ns}/lidar/points')
         self.declare_parameter('lidar_frame', f'{prefix}lidar_link')
@@ -109,6 +116,11 @@ class PerceptionNode(Node):
         self.cone_confidence = g('cone_confidence')
         self.cone_arc, self.cone_half_hfov = g('cone_arc_enable'), g('cone_half_hfov')
         self.cone_sigma_fraction, self.map_res = g('cone_sigma_fraction'), g('map_resolution')
+        self.cone_arc_extent, self.cone_arc_shape = g('cone_arc_extent'), g('cone_arc_shape')
+        self._shift_acc = np.zeros(3, dtype=int)         # cells the window moved since the last debug line
+        self._dropped_acc = 0                            # occupied cells that left the window since then
+        self._stats_acc = {'cones': [0, 0, 0], 'lidar': [0, 0, 0]}   # touched, confirmed, weak since then
+        self._last_pos = None
         self._last_decay = None
         self._viz = None             # (position, yaw, six map distances) of the last metrics tick
 
@@ -141,6 +153,9 @@ class PerceptionNode(Node):
             self.map_marker_publisher = self.create_publisher(MarkerArray, f'{self.ns}/bt/local_map_markers', 1)
             self.create_timer(1.0 / float(g('map_publish_hz')), self.publish_map_viz)
             self.create_service(Trigger, f'{self.ns}/bt/clear_map', self.handle_clear_map)
+            self.map_grid_publisher = self.create_publisher(OccupancyGrid, f'{self.ns}/bt/local_map_grid', 1)
+            if g('map_debug'):
+                self.create_timer(float(g('map_debug_period')), self.log_map_debug)
         self.get_logger().info(f'Perception source={self.source}, publishing {self.ns}/bt/obstacle_metrics')
 
     # --- inputs ---------------------------------------------------------------------------------
@@ -156,6 +171,18 @@ class PerceptionNode(Node):
         tr, q = t.transform.translation, t.transform.rotation
         return np.array([tr.x, tr.y, tr.z]), P.yaw_from_quat(q.x, q.y, q.z, q.w)
 
+    def _recenter(self, center) -> None:
+        """Follow the vehicle with the window and keep count of how far it moved (for the debug line)."""
+        self._shift_acc += self.map.recenter(center)
+        self._dropped_acc += self.map.last_dropped
+        self._last_pos = np.asarray(center, dtype=float)
+
+    def _count(self, source, stats) -> None:
+        acc = self._stats_acc[source]
+        acc[0] += stats.touched
+        acc[1] += stats.confirmed
+        acc[2] += stats.weak
+
     def _mark_cones(self) -> None:
         """Put the cone readings in the map, weaker than the lidar. A horizontal cone does not say where in its
         field of view the obstacle is: it marks an arc across it, with a Gaussian confidence (strongest on the
@@ -164,14 +191,15 @@ class PerceptionNode(Node):
         if self.map is None or pose is None:
             return
         pos, yaw = pose
-        self.map.recenter(pos)
+        self._recenter(pos)
         front, lft, rgt, back, d_up, d_down = self.cones[:6]
         points, values, gains = [], [], []
         for base, d in ((yaw, front), (yaw + math.pi, back), (yaw + math.pi / 2.0, lft), (yaw - math.pi / 2.0, rgt)):
             if d >= P.NO_OBSTACLE:
                 continue
             if self.cone_arc:
-                pts, w = cone_arc_points(pos, base, d, self.cone_half_hfov, self.map_res, self.cone_sigma_fraction)
+                pts, w = cone_arc_points(pos, base, d, self.cone_half_hfov, self.map_res, self.cone_sigma_fraction,
+                                         extent=self.cone_arc_extent, shape=self.cone_arc_shape)
             else:
                 pts, w = pos + d * np.array([[math.cos(base), math.sin(base), 0.0]]), np.ones(1)
             points.append(pts)
@@ -183,7 +211,8 @@ class PerceptionNode(Node):
                 values.append(np.array([self.cone_confidence]))
                 gains.append(np.array([self.cone_gain]))
         if points:
-            self.map.integrate(np.vstack(points), np.concatenate(values), gain=np.concatenate(gains))
+            self._count('cones', self.map.integrate(np.vstack(points), np.concatenate(values),
+                                                    gain=np.concatenate(gains)))
 
     def on_local_position(self, msg) -> None:
         self.speed = math.sqrt(msg.vx ** 2 + msg.vy ** 2 + msg.vz ** 2)
@@ -236,10 +265,11 @@ class PerceptionNode(Node):
         z_drone = drone.transform.translation.z
         if self.map is not None:
             drone_pos = np.array(tf_parts(drone)[0])
-            self.map.recenter(drone_pos)
+            self._recenter(drone_pos)
             # Whole cloud, only the ground removed (the map is 3D); the vehicle's own points are skipped
-            self.map.integrate(odom_pts[z_world >= self.z_ground + self.ground_margin], 1.0,
-                               exclude_center=drone_pos, exclude_radius=self.map_self_radius, gain=self.lidar_gain)
+            self._count('lidar', self.map.integrate(
+                odom_pts[z_world >= self.z_ground + self.ground_margin], 1.0,
+                exclude_center=drone_pos, exclude_radius=self.map_self_radius, gain=self.lidar_gain))
         kept = P.filter_points(body, z_world, self.z_ground, z_drone, self.ground_margin, self.band)
         left, right = P.lateral_distances(kept)
         self.cloud = (P.frontal_distance(kept, self.half_width), left, right, P.rear_distance(kept), self._now())
@@ -298,8 +328,54 @@ class PerceptionNode(Node):
         return response
 
     # --- visualization --------------------------------------------------------------------------
+    def log_map_debug(self) -> None:
+        """One line per period: how the window followed the vehicle and whether the sensors re-see what the map knows.
+        ``re-seen`` close to 100 % while moving means the vehicle is travelling ALONG an obstacle (the new readings land
+        on cells that are already occupied); a low value means new obstacles or the map is not being matched."""
+        if self.map is None or self._last_pos is None:
+            return
+        offset = (self._last_pos - self.map.window_center()) / self.map_res          # vehicle vs. window center, in cells
+        parts = []
+        for name, (touched, confirmed, weak) in self._stats_acc.items():
+            occupied = touched - weak
+            if occupied > 0:
+                parts.append(f"{name}: {occupied} occupied hits, re-seen {100.0 * confirmed / occupied:.0f}% "
+                             f"(new {occupied - confirmed}), {weak} weak")
+        self.get_logger().info(
+            f"map window origin=({self.map.origin[0]:.2f}, {self.map.origin[1]:.2f}, {self.map.origin[2]:.2f}) "
+            f"shifted {tuple(int(v) for v in self._shift_acc)} cells (dropped {self._dropped_acc} occupied) "
+            f"vehicle-from-center=({offset[0]:+.1f}, {offset[1]:+.1f}, {offset[2]:+.1f}) cells "
+            f"occupied={int((self.map.grid >= self.map.threshold).sum())} | " + ('; '.join(parts) or 'no hits'))
+        self._shift_acc[:] = 0
+        self._dropped_acc = 0
+        self._stats_acc = {'cones': [0, 0, 0], 'lidar': [0, 0, 0]}
+
+    def publish_map_grid(self, stamp) -> None:
+        """Top-down slice at the vehicle height as an OccupancyGrid, in the window the planner really uses."""
+        pose = self._drone_pose()
+        if pose is None:
+            return
+        z = float(pose[0][2])
+        layer = self.map.slice_xy(z, self.map_band)                                   # [nx, ny]
+        data = np.clip(layer / self.map.max_confidence, 0.0, 1.0) * 100.0
+        data[np.logical_and(data > 0.0, data < 1.0)] = 1.0                              # weak marks stay visible
+        data = np.ceil(data).astype(np.int8)
+        for edge in (data[0, :], data[-1, :], data[:, 0], data[:, -1]):                 # the window border
+            edge[edge == 0] = 3
+        msg = OccupancyGrid()
+        msg.header.stamp, msg.header.frame_id = stamp, self.odom_frame
+        msg.info.resolution = float(self.map.res)
+        msg.info.width, msg.info.height = int(data.shape[0]), int(data.shape[1])
+        msg.info.origin.position.x, msg.info.origin.position.y = float(self.map.origin[0]), float(self.map.origin[1])
+        msg.info.origin.position.z = z
+        msg.info.origin.orientation.w = 1.0
+        msg.data = data.T.flatten().tolist()                                            # row-major, x fastest
+        self.map_grid_publisher.publish(msg)
+
     def publish_map_viz(self) -> None:
         stamp = self.get_clock().now().to_msg()
+        if self.map_grid_publisher.get_subscription_count() > 0:
+            self.publish_map_grid(stamp)
         if self.map_cloud_publisher.get_subscription_count() > 0:
             pts = self.map.occupied_points()
             cloud = PointCloud2()

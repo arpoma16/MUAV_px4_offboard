@@ -212,3 +212,27 @@ def test_the_arc_widens_as_the_obstacle_keeps_being_seen():
         m.integrate(pts, 0.6 * w, gain=0.1 * w)
     assert 0.0 < first < occupied_width()
     assert occupied_width() > 2.0                         # ends up covering most of the cone
+
+
+def test_flat_cone_shape_is_a_segment_perpendicular_to_the_axis_at_the_reading_depth():
+    pts, w = cone_arc_points(ORIGIN, 0.0, 8.0, 0.2618, 0.25, 0.75, extent=1.0, shape='flat')
+    assert pts[:, 0] == pytest.approx(ORIGIN[0] + 8.0)                          # all at depth 8 m: a flat wall
+    assert pts[:, 1].max() - pts[:, 1].min() == pytest.approx(2 * 8.0 * math.tan(0.2618), abs=0.3)
+    assert w[len(w) // 2] == pytest.approx(1.0) and w == pytest.approx(w[::-1])
+    arc, _ = cone_arc_points(ORIGIN, 0.0, 8.0, 0.2618, 0.25, 0.75, extent=1.0, shape='arc')
+    assert arc[0, 0] < pts[0, 0]                                                # the arc bends back towards the vehicle
+
+
+def test_flat_cone_shape_follows_the_cone_axis():
+    pts, _ = cone_arc_points(ORIGIN, math.pi / 2, 5.0, 0.2618, 0.25, 0.75, shape='flat')
+    assert pts[:, 1] == pytest.approx(ORIGIN[1] + 5.0)                          # axis +y: the segment is at y = 5, along x
+
+
+def test_slice_xy_is_the_top_down_view_of_the_window_at_the_vehicle_height():
+    m = make_map()
+    m.integrate([[2.0, 1.0, 10.0], [2.0, 1.0, 20.0], [-3.0, -2.0, 10.4]], 1.0)       # the second one is out of the vertical window
+    layer = m.slice_xy(10.0, 0.6)
+    assert layer.shape == (80, 80)
+    assert (layer >= m.threshold).sum() == 2                                        # the two at the vehicle height
+    ix, iy, _ = m.world_to_index([2.0, 1.0, 10.0])
+    assert layer[ix, iy] == pytest.approx(1.0)
