@@ -27,7 +27,7 @@ from geometry_msgs.msg import PoseStamped
 from std_msgs.msg import Bool, Float32MultiArray, String
 from std_srvs.srv import SetBool
 from px4_msgs.msg import (
-    SensorGnss, VehicleCommand, VehicleCommandAck, VehicleGnss, VehicleLocalPosition, VehicleStatus)
+    GimbalDeviceAttitudeStatus, SensorGnss, VehicleCommand, VehicleCommandAck, VehicleGnss, VehicleLocalPosition, VehicleStatus)
 from muav_gcs_interfaces.msg import GCSCommand as GCSCommandMsg, GCSCommandAck
 from muav_gcs_interfaces.srv import GCSCommand, LoadMission
 
@@ -37,6 +37,7 @@ from muav_px4_offboard.bt.bt_nodes import BTParams
 from muav_px4_offboard.bt.manual_commands import ManualCommands
 from muav_px4_offboard.bt.bt_tree import build_mission_tree
 from muav_px4_offboard.core.mission import Mission, MissionError, YawMode, mission_from_request
+from muav_px4_offboard.core import gimbal as GB
 from muav_px4_offboard.core import visual_landing as VL
 from muav_px4_offboard.core.perception import NO_OBSTACLE
 from muav_px4_offboard.bt.px4_offboard_bridge import Px4OffboardBridge
@@ -106,6 +107,14 @@ class OffboardMissionBT(Node):
         self.create_subscription(Bool, f'{self.ns}/aruco_estimated/detected', self.on_marker_detected, 10)
         self._marker_detected, self._marker_pose_rx = False, -math.inf
         self.create_timer(1.0, self.check_camera)
+        # Gimbal: PX4 only exports the device attitude. It tells whether the gimbal exists and whether it is moving.
+        self.create_subscription(
+            GimbalDeviceAttitudeStatus, fmu_out_topic(self.ns, 'gimbal_device_attitude_status', GimbalDeviceAttitudeStatus),
+            self.on_gimbal_attitude, qos_profile)
+        self._gimbal_rx = -math.inf
+        self._gimbal_params = GB.GimbalParams(
+            moving_rate=self.params.gimbal_moving_rate, pitch_tol_deg=self.params.gimbal_pitch_tol_deg,
+            yaw_tol_deg=self.params.gimbal_yaw_tol_deg)
 
         # GCS -> UAV commands: pause / resume / relative move / cancel. The reply is immediate; the progress and the end of
         # a move come on <ns>/offboard/out/gcs_command_ack (as with the PX4 vehicle commands)
@@ -171,6 +180,7 @@ class OffboardMissionBT(Node):
         self.bb.set(perception_fresh=self._metrics_rx is not None and now - self._metrics_rx <= self.metrics_timeout)
         for event in self.bb.pop_events():          # results of GCS commands that finished while the tree was running
             self.publish_gcs_ack(event['command'], event['result'], event['reason'], event['param2'])
+        self.bb.set(gimbal_present=(now - self._gimbal_rx) <= self.params.gimbal_timeout)
         self.bb.set(last_tick=now, plan_valid=(now - self._plan_rx) <= self.plan_timeout,
                     marker_seen=self._marker_detected and (now - self._marker_pose_rx) <= self.params.visual_marker_timeout)
         if self.bb.get('setpoint_enabled'):   # the planner only works while we are flying
@@ -246,6 +256,14 @@ class OffboardMissionBT(Node):
         self.bb.set(marker_err=list(VL.marker_error_from_camera(p.x, p.y)),
                     marker_yaw_err=VL.marker_heading_error(o.x, o.y, o.z, o.w))
         self._marker_pose_rx = time.monotonic()
+
+    def on_gimbal_attitude(self, msg) -> None:
+        pitch, yaw = GB.attitude(msg.q, msg.device_flags,
+                                 self.bb.get('heading_current'))
+        self.bb.set(gimbal_pitch=math.degrees(pitch), gimbal_yaw=yaw,
+                    gimbal_moving=GB.is_moving(msg.angular_velocity_x, msg.angular_velocity_y, msg.angular_velocity_z,
+                                               self._gimbal_params))
+        self._gimbal_rx = time.monotonic()
 
     def on_marker_detected(self, msg) -> None:
         self._marker_detected = bool(msg.data)

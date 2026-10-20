@@ -23,6 +23,14 @@ class FakeCommands:
     def land(self):
         self.calls.append('land')
 
+    gimbal = None                                                       # (kind, ...) of each gimbal command
+
+    def gimbal_configure(self):
+        self.gimbal = (self.gimbal or []) + [('configure',)]
+
+    def gimbal_point(self, pitch_deg, yaw_deg, flags):
+        self.gimbal = (self.gimbal or []) + [('point', pitch_deg, yaw_deg, flags)]
+
 
 class Rig:
     """Behavior tree + blackboard + fake PX4 commands + controllable clock."""
@@ -513,6 +521,71 @@ def test_visual_landing_hovers_if_the_marker_is_lost_and_lands_after_the_timeout
     assert rig.bb.get('vel_target') == [0.0, 0.0, 0.0] and 'land' not in rig.cmd.calls     # hovering, not guessing
     rig.tick(30)                                                            # past 3 s
     assert rig.cmd.calls[-1] == 'land'
+
+
+# --- visual landing with a gimbal: its angles are in the world frame, so it has to face where the vehicle faces -------
+def gimbal_rig(heading=0.5, aligned=False, **params):
+    rig = Rig(finish_action=FinishAction.VISUAL_LANDING, **params)
+    rig.bb.set(camera_available=True, gimbal_present=True, gimbal_moving=False, heading_current=heading,
+               gimbal_pitch=-90.0 if aligned else -20.0, gimbal_yaw=heading if aligned else 0.0)
+    fly_the_waypoints(rig)
+    rig.bb.set(heading_current=heading)
+    return rig
+
+
+def test_visual_landing_takes_the_gimbal_and_points_it_down_at_the_heading_before_searching():
+    rig = gimbal_rig(heading=0.5)
+    rig.tick(3)
+    assert rig.cmd.gimbal[0] == ('configure',)                              # takes the control first
+    kind, pitch, yaw, flags = rig.cmd.gimbal[1]
+    assert (kind, pitch, flags) == ('point', -90.0, 16) and yaw == pytest.approx(math.degrees(0.5))
+    assert rig.bb.get('pos_target') == [10.0, 10.0, -10.0]                  # holds the last waypoint meanwhile
+    rig.bb.set(marker_seen=True, marker_err=[1.0, 0.0], marker_yaw_err=0.0)
+    rig.tick(3)
+    assert rig.bb.get('vel_target')[2] == 0.0 or rig.bb.get('modo_control') != MODO_VELOCIDAD   # no descent yet
+
+
+def test_visual_landing_goes_on_once_the_gimbal_looks_down_aligned_and_stopped():
+    rig = gimbal_rig(heading=0.5)
+    rig.tick(3)
+    rig.bb.set(gimbal_pitch=-90.0, gimbal_yaw=0.5, gimbal_moving=True)      # there, but still moving
+    rig.bb.set(marker_seen=True, marker_err=[1.0, 0.0], marker_yaw_err=0.0)
+    rig.tick(3)
+    assert rig.bb.get('modo_control') != MODO_VELOCIDAD
+    rig.bb.set(gimbal_moving=False)
+    rig.tick(3)
+    assert rig.bb.get('modo_control') == MODO_VELOCIDAD and rig.bb.get('vel_target')[2] == pytest.approx(0.5)
+    assert rig.bb.get('control_heading') is False                           # no yaw lead: the camera would lose the alignment
+
+
+def test_visual_landing_lands_normally_if_the_gimbal_never_gets_there():
+    rig = gimbal_rig(gimbal_align_timeout=3.0)
+    rig.tick(20)
+    assert 'land' not in rig.cmd.calls
+    rig.tick(20)                                                            # past 3 s
+    assert rig.cmd.calls[-1] == 'land' and rig.bb.get('pos_target') == [10.0, 10.0, -10.0]
+
+
+def test_visual_landing_stops_the_descent_while_the_gimbal_is_not_aligned_with_the_heading():
+    rig = gimbal_rig(heading=0.5, aligned=True)
+    rig.tick(3)
+    rig.bb.set(marker_seen=True, marker_err=[1.0, 0.0], marker_yaw_err=0.0)
+    rig.tick(3)
+    assert rig.bb.get('vel_target')[2] == pytest.approx(0.5)                # descending
+    sent = len(rig.cmd.gimbal or [])
+    rig.bb.set(heading_current=1.5)                                         # the vehicle turned
+    rig.tick(15)
+    assert rig.bb.get('vel_target') == [0.0, 0.0, 0.0] and 'land' not in rig.cmd.calls
+    assert len(rig.cmd.gimbal) > sent and rig.cmd.gimbal[-1][2] == pytest.approx(math.degrees(1.5))
+
+
+def test_visual_landing_without_gimbal_data_assumes_a_fixed_camera():
+    rig = Rig(finish_action=FinishAction.VISUAL_LANDING)                    # gimbal_present is False
+    rig.bb.set(camera_available=True)
+    fly_the_waypoints(rig)
+    rig.bb.set(marker_seen=True, marker_err=[1.0, 0.0], marker_yaw_err=0.0, heading_current=0.0)
+    rig.tick(3)
+    assert rig.cmd.gimbal is None and rig.bb.get('control_heading') is True
 
 
 # --- a mission sent while the vehicle is already flying (hover after a finish action) ---------------------

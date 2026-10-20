@@ -17,6 +17,7 @@ from muav_px4_offboard.bt.blackboard import MODO_POSICION, MODO_VELOCIDAD, Track
 from muav_px4_offboard.bt.commands import (
     REASON_OBSTACLE, REASON_TIMEOUT, RESULT_ACCEPTED, RESULT_FAILED, finish_move)
 from muav_px4_offboard.core.local_planner import STATUS_AVOID, STATUS_NO_PATH
+from muav_px4_offboard.core import gimbal as GB
 from muav_px4_offboard.core import visual_landing as VL
 from muav_px4_offboard.core.mission import FinishAction, Mission
 
@@ -58,6 +59,13 @@ class BTParams:
     visual_marker_timeout: float = 3.0   # s, a marker pose older than this counts as lost
     visual_search_time: float = 10.0     # s hovering at the last waypoint waiting to see the marker
     visual_lost_timeout: float = 15.0    # s hovering with the marker lost during the descent
+    gimbal_timeout: float = 2.0          # s without gimbal_device_attitude_status -> the gimbal is not there
+    gimbal_pitch_tol_deg: float = 5.0    # deg from straight down that still counts as pointing down
+    gimbal_yaw_tol_deg: float = 5.0      # deg from the vehicle heading that still counts as aligned
+    gimbal_moving_rate: float = 0.05     # rad/s, angular speed above which the gimbal counts as moving
+    gimbal_yaw_flags: int = 16           # param5 of DO_GIMBAL_MANAGER_PITCHYAW (16 = YAW_LOCK: yaw fixed in the world)
+    gimbal_resend_period: float = 1.0    # s between the commands that (re)point the gimbal while it is not aligned
+    gimbal_align_timeout: float = 10.0   # s to get it pointing down and aligned before landing normally instead
     takeoff_height: float = 10.0     # m AGL
     takeoff_tolerance: float = 0.5   # m
     landing_height: float = 5.0      # m AGL, hold point above home before commanding land
@@ -535,7 +543,7 @@ class ActionFinMision(_Node):
     where it is. The other actions send ``land`` and stop the setpoints.
     """
 
-    SEARCH, DESCEND = 'search', 'descend'
+    ALIGN, SEARCH, DESCEND = 'align', 'search', 'descend'
 
     def __init__(self, name, bb, params, commands, now_fn=time.monotonic, logger=None):
         super().__init__(name, bb, params, logger)
@@ -551,6 +559,12 @@ class ActionFinMision(_Node):
         self._reached = False
         self._phase = self.SEARCH
         self._lost_since = None
+        self._gimbal_sent = -math.inf
+        if self._action == FinishAction.VISUAL_LANDING:
+            if self.bb.get('gimbal_present'):
+                self._phase = self.ALIGN                           # first the camera: straight down, facing where we face
+            else:
+                self._warn("Visual landing: no gimbal reports its attitude, assuming a fixed downward camera")
         pos = self.bb.get('pos_current')
         if self._action in (FinishAction.HOVER, FinishAction.VISUAL_LANDING, FinishAction.AUTO_LANDING):
             self._hold = list(mission.waypoints[-1])
@@ -609,6 +623,14 @@ class ActionFinMision(_Node):
                                    "there is none: landing at the last waypoint instead")
         now = self._now()
         seen = self.bb.get('marker_seen')
+        if self._phase == self.ALIGN:
+            return self._align_gimbal(now)
+        gimbal = self.bb.get('gimbal_present')
+        if gimbal and not self._gimbal_aligned():                  # the vehicle turned (or the gimbal drifted): stop and re-aim
+            self._point_gimbal(now)
+            self.bb.set(modo_control=MODO_VELOCIDAD, vel_target=[0.0, 0.0, 0.0], control_heading=False,
+                        is_hovering=False, setpoint_enabled=True)
+            return Status.RUNNING
         if self._phase == self.SEARCH:
             self._hold_position()
             if seen:
@@ -641,8 +663,44 @@ class ActionFinMision(_Node):
                 max_yaw_lead=self.p.visual_max_yaw_lead))
         if cmd.land_now:
             return self._land_here("Visual landing: centered and low enough")
+        # With a gimbal the yaw is NOT led by the marker: turning the vehicle would break the alignment of the camera
         self.bb.set(modo_control=MODO_VELOCIDAD, vel_target=list(cmd.vel_ned), yaw_target=cmd.yaw,
-                    control_heading=True, is_hovering=False, setpoint_enabled=True)
+                    control_heading=not gimbal, is_hovering=False, setpoint_enabled=True)
+        return Status.RUNNING
+
+    # --- the gimbal of the visual landing -------------------------------------------------------
+    def _gimbal_params(self):
+        return GB.GimbalParams(pitch_tol_deg=self.p.gimbal_pitch_tol_deg, yaw_tol_deg=self.p.gimbal_yaw_tol_deg,
+                               moving_rate=self.p.gimbal_moving_rate, yaw_flags=int(self.p.gimbal_yaw_flags))
+
+    def _gimbal_aligned(self) -> bool:
+        return GB.aligned_down(math.radians(self.bb.get('gimbal_pitch')), self.bb.get('gimbal_yaw'),
+                               self.bb.get('heading_current'), self._gimbal_params())
+
+    def _point_gimbal(self, now, configure=False) -> None:
+        """Point it straight down at the heading the vehicle has now (rate limited; the first time it takes the control)."""
+        if now - self._gimbal_sent < self.p.gimbal_resend_period:
+            return
+        self._gimbal_sent = now
+        if configure:
+            self._commands.gimbal_configure()
+        self._commands.gimbal_point(GB.DOWN_PITCH_DEG, math.degrees(self.bb.get('heading_current')),
+                                    int(self.p.gimbal_yaw_flags))
+
+    def _align_gimbal(self, now):
+        """Hover over the last waypoint until the gimbal looks down, faces the heading and has stopped moving."""
+        self._hold_position()
+        if not self.bb.get('gimbal_present'):
+            self._warn("Visual landing: the gimbal stopped reporting, landing at the last waypoint instead")
+            return self._land_here()
+        if self._gimbal_aligned() and not self.bb.get('gimbal_moving'):
+            self._info("Gimbal pointing down and aligned with the heading")
+            self._phase, self._t0 = self.SEARCH, now
+            return Status.RUNNING
+        if now - self._t0 > self.p.gimbal_align_timeout:
+            return self._land_here(f"Visual landing: the gimbal did not point down in {self.p.gimbal_align_timeout:.0f} s "
+                                   f"(pitch {self.bb.get('gimbal_pitch'):.0f} deg), landing at the last waypoint instead")
+        self._point_gimbal(now, configure=True)       # (re)take the control and re-aim until it gets there
         return Status.RUNNING
 
 

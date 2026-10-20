@@ -68,6 +68,12 @@ Pendiente / a tener en cuenta:
   setpoints): no se puede correr a la vez que el BT. El BT reutiliza su ley de control (`core/visual_landing.py`) y lee
   `aruco_estimated/{pose,detected}`; hay que lanzar `aruco_detector` y `aruco_pose_estimator` aparte. Supone cámara hacia
   abajo, o un gimbal apuntando abajo y alineado con el cuerpo (`camera_roll_offset` de vision_landing no está portado).
+- Gimbal (aterrizaje visual): `core/gimbal.py`. PX4 solo exporta por DDS `gimbal_device_attitude_status` (no el estado del
+  manager): de ahí salen "existe" (llega el topic) y "se mueve" (velocidad angular). Los ángulos son del MUNDO (yaw 0 = norte):
+  el BT toma el control (1001), lo apunta a pitch -90 con el yaw del dron (1000, flags 16 = YAW_LOCK) y no baja si no está
+  alineado; con gimbal no hay adelanto de yaw por el marcador, para no desalinear la cámara. Sin gimbal asume cámara fija.
+  Pendiente: confirmar en el sim que `x500_gimbal` publica ese topic y que el flag 16 es el correcto; no se mira el ack
+  DENIED del 1000 (solo se reenvía cada `gimbal_resend_period`); la ley de control no compensa un desfase de yaw.
 - Sin validar en simulación ni en vuelo: el aterrizaje visual y el pose del marcador (signos de error y de yaw).
 
 ## Comandos de la GCS: pausar / reanudar / mover (docs/gcs_commands.md)

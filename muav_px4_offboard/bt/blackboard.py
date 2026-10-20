@@ -79,6 +79,11 @@ class MissionBlackboard:
             'marker_seen': False,                   # detected and its pose is fresh
             'marker_err': [0.0, 0.0],               # [forward, right] error of the marker in the body frame (m)
             'marker_yaw_err': 0.0,                  # vehicle-to-marker heading error (rad)
+            # --- gimbal (gimbal_device_attitude_status; angles in the WORLD frame, see core/gimbal.py) ---
+            'gimbal_present': False,                # the gimbal reported its attitude recently
+            'gimbal_pitch': 0.0,                    # deg, against the horizon (-90 = straight down)
+            'gimbal_yaw': 0.0,                      # rad, from north
+            'gimbal_moving': False,                 # angular speed over gimbal_moving_rate
             # --- recovery when there is no path ---
             'recovery_attempts': 0,
             'recovery_last': -1e9,                  # now_fn time of the last no-path recovery step

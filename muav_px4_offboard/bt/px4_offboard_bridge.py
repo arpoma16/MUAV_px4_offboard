@@ -23,6 +23,7 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 from px4_msgs.msg import GotoSetpoint, OffboardControlMode, TrajectorySetpoint, VehicleCommand
 
+from muav_px4_offboard.core import gimbal as GB
 from muav_px4_offboard.bt.blackboard import MODO_POSICION, MODO_VELOCIDAD, MissionBlackboard
 
 
@@ -143,6 +144,14 @@ class Px4OffboardBridge(Node):
         msg.from_external = True
         msg.timestamp = self._now_us()
         self.vehicle_command_publisher.publish(msg)
+
+    def gimbal_configure(self) -> None:
+        """Take the gimbal's primary control (DO_GIMBAL_MANAGER_CONFIGURE); without it the pitch/yaw command is DENIED."""
+        self.publish_vehicle_command(VehicleCommand.VEHICLE_CMD_DO_GIMBAL_MANAGER_CONFIGURE, **GB.configure_params())
+
+    def gimbal_point(self, pitch_deg, yaw_deg, flags) -> None:
+        self.publish_vehicle_command(VehicleCommand.VEHICLE_CMD_DO_GIMBAL_MANAGER_PITCHYAW,
+                                     **GB.pitchyaw_params(pitch_deg, yaw_deg, flags))
 
     def arm(self) -> None:
         self.publish_vehicle_command(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, param1=1.0)

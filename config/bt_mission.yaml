@@ -52,6 +52,14 @@
     visual_marker_timeout: 3.0  # [s] una pose del marcador más vieja que esto cuenta como perdida
     visual_search_time: 10.0    # [s] en hover sobre el último waypoint esperando ver el marcador; luego aterriza ahí
     visual_lost_timeout: 15.0   # [s] marcador perdido durante el descenso: hover y espera; luego aterriza ahí
+    # --- gimbal (aterrizaje visual): lo deja mirando abajo y con el yaw del dron; sus ángulos son del MUNDO, no del cuerpo ---
+    gimbal_timeout: 2.0         # [s] sin gimbal_device_attitude_status se considera que no hay gimbal (se asume cámara fija)
+    gimbal_pitch_tol_deg: 5.0   # [deg] margen respecto a -90 (mirando abajo)
+    gimbal_yaw_tol_deg: 5.0     # [deg] margen respecto al rumbo del dron
+    gimbal_moving_rate: 0.05    # [rad/s] velocidad angular por encima de la cual se considera que se mueve
+    gimbal_yaw_flags: 16        # param5 de DO_GIMBAL_MANAGER_PITCHYAW (16 = YAW_LOCK: yaw fijo respecto al mundo)
+    gimbal_resend_period: 1.0   # [s] entre comandos para (re)apuntarlo mientras no está alineado
+    gimbal_align_timeout: 10.0  # [s] para llegar a mirar abajo y alineado; si no, aterriza normal en el último waypoint
     takeoff_height: 10.0        # [m] altura de despegue (AGL)
     takeoff_tolerance: 0.5      # [m]
     landing_height: 5.0         # [m] punto de espera sobre home antes de aterrizar
