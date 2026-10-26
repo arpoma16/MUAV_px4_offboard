@@ -139,7 +139,7 @@ class UAVMock(Node):
         self.gps_pub = self.create_publisher(
             VehicleGnss, f'{self.ns}/fmu/out/vehicle_gnss', qos_profile)
         self.battery_pub = self.create_publisher(
-            BatteryStatus, f'{self.ns}/fmu/out/battery_status', qos_profile)
+            BatteryStatus, fmu_out_topic(self.ns, 'battery_status', BatteryStatus), qos_profile)
 
         # Servicios: mismos nombres/tipos que offboard_mission
         self.srv_load = self.create_service(
