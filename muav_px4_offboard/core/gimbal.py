@@ -16,6 +16,9 @@ from dataclasses import dataclass
 DEVICE_FLAGS_YAW_IN_VEHICLE_FRAME = 32          # px4_msgs/GimbalDeviceAttitudeStatus
 GIMBAL_MANAGER_FLAGS_YAW_LOCK = 16              # DO_GIMBAL_MANAGER_PITCHYAW param5: yaw fixed in the world
 
+GIMBAL_MANAGER_FLAGS_YAW_IN_VEHICLE_FRAME = 32  # DO_GIMBAL_MANAGER_PITCHYAW param5: yaw relative to the vehicle heading
+GIMBAL_MANAGER_FLAGS_YAW_IN_EARTH_FRAME = 64    # ... relative to north
+
 DOWN_PITCH_DEG = -90.0
 
 
@@ -74,6 +77,17 @@ def aligned_down(pitch: float, yaw: float, heading: float, p: GimbalParams = Non
 def configure_params() -> dict:
     """DO_GIMBAL_MANAGER_CONFIGURE (1001): this component takes the primary control (-2 = the sender itself)."""
     return {'param1': -2.0, 'param2': -2.0, 'param3': -1.0, 'param4': -1.0, 'param7': 0.0}
+
+
+def command_yaw_deg(heading_deg: float, flags: int) -> float:
+    """Yaw to command so the top of the image faces the vehicle heading.
+
+    World frame (YAW_LOCK / YAW_IN_EARTH_FRAME): the heading itself. Vehicle frame (YAW_IN_VEHICLE_FRAME, or no frame flag at
+    all): 0, since the yaw is already relative to the heading; sending the heading there would turn the gimbal by that much.
+    """
+    vehicle = bool(flags & GIMBAL_MANAGER_FLAGS_YAW_IN_VEHICLE_FRAME)
+    world = bool(flags & (GIMBAL_MANAGER_FLAGS_YAW_LOCK | GIMBAL_MANAGER_FLAGS_YAW_IN_EARTH_FRAME))
+    return float(heading_deg) if world and not vehicle else 0.0
 
 
 def pitchyaw_params(pitch_deg: float, yaw_deg: float, flags: int = GIMBAL_MANAGER_FLAGS_YAW_LOCK) -> dict:

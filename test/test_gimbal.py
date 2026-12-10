@@ -62,3 +62,15 @@ def test_command_params_match_the_documented_commands():
     cmd = G.pitchyaw_params(-90.0, 45.0)
     assert cmd['param1'] == -90.0 and cmd['param2'] == 45.0 and cmd['param5'] == 16.0
     assert math.isnan(cmd['param3']) and math.isnan(cmd['param4'])
+
+
+@pytest.mark.parametrize('flags', [G.GIMBAL_MANAGER_FLAGS_YAW_LOCK, G.GIMBAL_MANAGER_FLAGS_YAW_IN_EARTH_FRAME,
+                                   G.GIMBAL_MANAGER_FLAGS_YAW_LOCK | G.GIMBAL_MANAGER_FLAGS_YAW_IN_EARTH_FRAME])
+def test_the_commanded_yaw_is_the_heading_in_the_world_frame(flags):
+    assert G.command_yaw_deg(37.0, flags) == 37.0
+
+
+@pytest.mark.parametrize('flags', [0, G.GIMBAL_MANAGER_FLAGS_YAW_IN_VEHICLE_FRAME,
+                                   G.GIMBAL_MANAGER_FLAGS_YAW_LOCK | G.GIMBAL_MANAGER_FLAGS_YAW_IN_VEHICLE_FRAME])
+def test_the_commanded_yaw_is_zero_in_the_vehicle_frame(flags):
+    assert G.command_yaw_deg(37.0, flags) == 0.0

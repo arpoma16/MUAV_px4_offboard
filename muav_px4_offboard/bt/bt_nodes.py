@@ -684,8 +684,9 @@ class ActionFinMision(_Node):
         self._gimbal_sent = now
         if configure:
             self._commands.gimbal_configure()
-        self._commands.gimbal_point(GB.DOWN_PITCH_DEG, math.degrees(self.bb.get('heading_current')),
-                                    int(self.p.gimbal_yaw_flags))
+        flags = int(self.p.gimbal_yaw_flags)
+        self._commands.gimbal_point(GB.DOWN_PITCH_DEG,
+                                    GB.command_yaw_deg(math.degrees(self.bb.get('heading_current')), flags), flags)
 
     def _align_gimbal(self, now):
         """Hover over the last waypoint until the gimbal looks down, faces the heading and has stopped moving."""

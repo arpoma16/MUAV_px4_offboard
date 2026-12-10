@@ -57,7 +57,11 @@
     gimbal_pitch_tol_deg: 5.0   # [deg] margen respecto a -90 (mirando abajo)
     gimbal_yaw_tol_deg: 5.0     # [deg] margen respecto al rumbo del dron
     gimbal_moving_rate: 0.05    # [rad/s] velocidad angular por encima de la cual se considera que se mueve
-    gimbal_yaw_flags: 16        # param5 de DO_GIMBAL_MANAGER_PITCHYAW (16 = YAW_LOCK: yaw fijo respecto al mundo)
+    # param5 de DO_GIMBAL_MANAGER_PITCHYAW. 32 = YAW_IN_VEHICLE_FRAME: el yaw va en el frame del dron, así que la imagen
+    # mira hacia donde mira el dron por construcción. NO usar 16 (YAW_LOCK) ni 64 (YAW_IN_EARTH_FRAME): en el gimbal de
+    # Gazebo/PX4 multiplican por la actitud del dron y con pitch -90 caen en la singularidad de Euler (se atasca en -45
+    # o oscila entre -90 y -50). Con 32 (o 0) llega a -90 y queda quieto.
+    gimbal_yaw_flags: 32
     gimbal_resend_period: 1.0   # [s] entre comandos para (re)apuntarlo mientras no está alineado
     gimbal_align_timeout: 10.0  # [s] para llegar a mirar abajo y alineado; si no, aterriza normal en el último waypoint
     takeoff_height: 10.0        # [m] altura de despegue (AGL)
