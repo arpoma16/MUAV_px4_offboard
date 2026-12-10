@@ -9,13 +9,15 @@
     for longer than lost_timeout_sec, prediction stops and marker_detected=false is
     published, mirroring aruco_detector's "no stale data" contract.
 @Input Topics: <ns>/aruco/pose (geometry_msgs/PoseStamped), <ns>/aruco/detected (std_msgs/Bool)
-@Output Topics: aruco_estimated/pose (geometry_msgs/PoseStamped), aruco_estimated/detected (std_msgs/Bool)
+@Output Topics: aruco_estimated/pose (geometry_msgs/PoseStamped), aruco_estimated/detected (std_msgs/Bool),
+    aruco_estimated/velocity (geometry_msgs/Vector3Stamped): velocity of the marker RELATIVE to the camera, in the
+    camera optical frame [m/s] (the Kalman velocity states). It is the marker's own motion minus the vehicle's.
 """
 
 import numpy as np
 import rclpy
 from rclpy.node import Node
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, Vector3Stamped
 from std_msgs.msg import Bool
 
 
@@ -30,6 +32,7 @@ class ArucoPoseEstimator(Node):
         self.declare_parameter('detected_topic', 'aruco/detected')
         self.declare_parameter('estimated_pose_topic', 'aruco_estimated/pose')
         self.declare_parameter('estimated_detected_topic', 'aruco_estimated/detected')
+        self.declare_parameter('estimated_velocity_topic', 'aruco_estimated/velocity')
         self.declare_parameter('lost_timeout_sec', 1.0)
         self.declare_parameter('process_noise_pos', 0.05)
         self.declare_parameter('process_noise_vel', 0.5)
@@ -55,6 +58,8 @@ class ArucoPoseEstimator(Node):
             PoseStamped, self.get_parameter('estimated_pose_topic').value, 10)
         self.estimated_detected_pub = self.create_publisher(
             Bool, self.get_parameter('estimated_detected_topic').value, 10)
+        self.estimated_velocity_pub = self.create_publisher(
+            Vector3Stamped, self.get_parameter('estimated_velocity_topic').value, 10)
 
         # Subscribers
         self.create_subscription(
@@ -131,6 +136,13 @@ class ArucoPoseEstimator(Node):
 
         self.estimated_pose_pub.publish(pose_msg)
         self.estimated_detected_pub.publish(Bool(data=True))
+
+        velocity_msg = Vector3Stamped()
+        velocity_msg.header = pose_msg.header
+        velocity_msg.vector.x = float(self.state[3])
+        velocity_msg.vector.y = float(self.state[4])
+        velocity_msg.vector.z = float(self.state[5])
+        self.estimated_velocity_pub.publish(velocity_msg)
 
     def _predict(self, now):
         """Advance the constant-velocity Kalman model to `now`."""

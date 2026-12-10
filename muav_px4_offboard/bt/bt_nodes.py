@@ -59,6 +59,15 @@ class BTParams:
     visual_marker_timeout: float = 3.0   # s, a marker pose older than this counts as lost
     visual_search_time: float = 10.0     # s hovering at the last waypoint waiting to see the marker
     visual_lost_timeout: float = 15.0    # s hovering with the marker lost during the descent
+    # --- marker on a MOVING platform (a boat); both off by default so a static marker behaves as before ---
+    visual_platform_ff: bool = False     # follow the platform velocity (vehicle + marker velocity seen by the camera) as feedforward
+    visual_ff_alpha: float = 0.2         # low-pass of that velocity per tick (1 = no filter)
+    visual_ff_max_speed: float = 3.0     # m/s, clamp of the feedforward
+    visual_blind_height: float = 1.2     # m AGL: with the feedforward on, below this a lost marker does not stop the descent
+    visual_lost_action: str = 'land'     # marker not found / lost for good: 'land' here, or 'retry' (climb and search again, never land blind)
+    visual_retry_max: int = 3            # 'retry': climbs before giving up and hovering (it does not land)
+    visual_retry_height: float = 8.0     # m AGL the retry climbs to, for a wider view of the deck
+    visual_retry_climb_speed: float = 1.0   # m/s
     gimbal_timeout: float = 2.0          # s without gimbal_device_attitude_status -> the gimbal is not there
     gimbal_pitch_tol_deg: float = 5.0    # deg from straight down that still counts as pointing down
     gimbal_yaw_tol_deg: float = 5.0      # deg from the vehicle heading that still counts as aligned
@@ -70,6 +79,7 @@ class BTParams:
     takeoff_tolerance: float = 0.5   # m
     landing_height: float = 5.0      # m AGL, hold point above home before commanding land
     landing_radius: float = 0.5      # m
+    home_at_launch: bool = False     # home = the (N, E) where the vehicle takes off, not the EKF origin (0, 0)
     engage_tick: int = 10            # takeoff tick at which OFFBOARD is requested
     arm_tick: int = 11               # takeoff tick at which the vehicle is armed
 
@@ -332,7 +342,8 @@ class ActionRecuperacionSinCamino(_Node):
         mission = self.bb.mission
         if not self.bb.get('aborting'):
             self._warn('No path after all the recoveries: aborting the mission, flying home')
-            home = Mission(waypoints=[[0.0, 0.0, -self.p.landing_height]], yaw_mode=mission.yaw_mode)
+            hx, hy = self.bb.get('home_pos')
+            home = Mission(waypoints=[[hx, hy, -self.p.landing_height]], yaw_mode=mission.yaw_mode)
             self.bb.set(aborting=True, mission_backup=mission)
             self.bb.mission = home
         else:
@@ -471,6 +482,12 @@ class ActionDespegue(_Node):
         self.bb.set(phase='cycle' if self._resume else 'takeoff')
         if self._resume:
             self._info("Already flying: skipping the takeoff, the mission starts from here")
+        elif self.p.home_at_launch:
+            # Home is where the vehicle is when it takes off, not the EKF origin: a vehicle launched from a boat that has
+            # sailed away would otherwise fly back to where the session started.
+            x, y = self.bb.get('pos_current')[:2]
+            self.bb.set(home_pos=[x, y])
+            self._info(f"Home set to the launch point (N={x:.1f}, E={y:.1f})")
 
     def _resume_flight(self):
         """Hold the current position; done as soon as OFFBOARD is active."""
@@ -494,7 +511,8 @@ class ActionDespegue(_Node):
         if t >= self.p.arm_tick:
             # First a slow 1 m hop (as the FSM did), then the full climb
             height = 1.0 if t <= self.p.arm_tick + 9 else self.p.takeoff_height
-            self.bb.set(modo_control=MODO_POSICION, pos_target=[0.0, 0.0, -height],
+            hx, hy = self.bb.get('home_pos')
+            self.bb.set(modo_control=MODO_POSICION, pos_target=[hx, hy, -height],
                         vel_xy_limit=1.0, control_heading=False, is_hovering=False, setpoint_enabled=True)
         self._tick += 1
 
@@ -514,9 +532,11 @@ class ActionAterrizar(_Node):
 
     def update(self):
         x, y, z = self.bb.get('pos_current')
+        hx, hy = self.bb.get('home_pos')
         hold_z = -self.p.landing_height
-        if abs(x) > self.p.landing_radius or abs(y) > self.p.landing_radius or z > hold_z + self.p.takeoff_tolerance:
-            self.bb.set(modo_control=MODO_POSICION, pos_target=[0.0, 0.0, hold_z], vel_xy_limit=self.p.cruise_vel_xy,
+        if (abs(x - hx) > self.p.landing_radius or abs(y - hy) > self.p.landing_radius
+                or z > hold_z + self.p.takeoff_tolerance):
+            self.bb.set(modo_control=MODO_POSICION, pos_target=[hx, hy, hold_z], vel_xy_limit=self.p.cruise_vel_xy,
                         control_heading=False, is_hovering=False, setpoint_enabled=True)
             return Status.RUNNING
         self._info("Landing...")
@@ -543,7 +563,7 @@ class ActionFinMision(_Node):
     where it is. The other actions send ``land`` and stop the setpoints.
     """
 
-    ALIGN, SEARCH, DESCEND = 'align', 'search', 'descend'
+    ALIGN, SEARCH, DESCEND, CLIMB, GIVE_UP = 'align', 'search', 'descend', 'climb', 'give_up'
 
     def __init__(self, name, bb, params, commands, now_fn=time.monotonic, logger=None):
         super().__init__(name, bb, params, logger)
@@ -559,6 +579,8 @@ class ActionFinMision(_Node):
         self._reached = False
         self._phase = self.SEARCH
         self._lost_since = None
+        self._ff = (0.0, 0.0)               # (north, east) m/s platform velocity, filtered
+        self._retries = 0
         self._gimbal_sent = -math.inf
         if self._action == FinishAction.VISUAL_LANDING:
             if self.bb.get('gimbal_present'):
@@ -631,25 +653,44 @@ class ActionFinMision(_Node):
             self.bb.set(modo_control=MODO_VELOCIDAD, vel_target=[0.0, 0.0, 0.0], control_heading=False,
                         is_hovering=False, setpoint_enabled=True)
             return Status.RUNNING
+        if seen:
+            self._update_platform_velocity()
+        if self._phase == self.GIVE_UP:
+            return self._give_up()
+        if self._phase == self.CLIMB:
+            return self._climb(now)
         if self._phase == self.SEARCH:
-            self._hold_position()
+            if self._retries and self.p.visual_platform_ff:        # after a climb the platform has moved on: go with it
+                self._hold_velocity(*self._ff_xy())
+            else:
+                self._hold_position()
             if seen:
                 self._info("Marker found, descending over it")
                 self._phase = self.DESCEND
             elif now - self._t0 > self.p.visual_search_time:
-                return self._land_here(f"Visual landing: marker not found in {self.p.visual_search_time:.0f} s, "
-                                       f"landing at the last waypoint instead")
+                return self._marker_gone(
+                    f"Visual landing: marker not found in {self.p.visual_search_time:.0f} s, "
+                    f"landing at the last waypoint instead", f"marker not found in {self.p.visual_search_time:.0f} s")
             return Status.RUNNING
 
         heading = self.bb.get('heading_current')
+        agl = -self.bb.get('pos_current')[2]
+        if not seen and self.p.visual_platform_ff and agl <= self.p.visual_blind_height:
+            # Close to the deck the marker leaves the field of view. It was centered a moment ago and the platform velocity
+            # is known: finish the descent riding along with it, which a NAV_LAND fixed to the ground would not.
+            if agl <= self.p.visual_land_height:
+                return self._land_here("Visual landing: low enough, the marker left the view; touching down on the platform")
+            self._hold_velocity(*self._ff_xy(), self.p.visual_descent_speed)
+            return Status.RUNNING
         if not seen:                                               # lost: hover and wait, do not guess
             if self._lost_since is None:
                 self._lost_since = now
                 self._warn("Visual landing: marker lost, hovering")
             if now - self._lost_since > self.p.visual_lost_timeout:
-                return self._land_here(f"Visual landing: marker lost for {self.p.visual_lost_timeout:.0f} s, landing here")
-            self.bb.set(modo_control=MODO_VELOCIDAD, vel_target=[0.0, 0.0, 0.0], control_heading=False,
-                        is_hovering=False, setpoint_enabled=True)
+                return self._marker_gone(
+                    f"Visual landing: marker lost for {self.p.visual_lost_timeout:.0f} s, landing here",
+                    f"marker lost for {self.p.visual_lost_timeout:.0f} s")
+            self._hold_velocity(*self._ff_xy())                    # 0 unless visual_platform_ff: then keep pace with the platform
             return Status.RUNNING
         self._lost_since = None
 
@@ -660,12 +701,69 @@ class ActionFinMision(_Node):
                 descent_speed=self.p.visual_descent_speed, xy_kp=self.p.visual_xy_kp,
                 max_xy_speed=self.p.visual_max_xy_speed, centered_tolerance=self.p.visual_centered_tolerance,
                 land_height=self.p.visual_land_height, yaw_kp=self.p.visual_yaw_kp,
-                max_yaw_lead=self.p.visual_max_yaw_lead))
+                max_yaw_lead=self.p.visual_max_yaw_lead),
+            platform_vel=self._ff_xy())
         if cmd.land_now:
             return self._land_here("Visual landing: centered and low enough")
         # With a gimbal the yaw is NOT led by the marker: turning the vehicle would break the alignment of the camera
         self.bb.set(modo_control=MODO_VELOCIDAD, vel_target=list(cmd.vel_ned), yaw_target=cmd.yaw,
                     control_heading=not gimbal, is_hovering=False, setpoint_enabled=True)
+        return Status.RUNNING
+
+    # --- a moving platform: velocity feedforward and what to do when the marker is gone ---------
+    def _ff_xy(self):
+        """(north, east) m/s the vehicle should keep on top of the platform's own motion (0 unless visual_platform_ff)."""
+        return self._ff if self.p.visual_platform_ff else (0.0, 0.0)
+
+    def _update_platform_velocity(self):
+        """Platform ground velocity = vehicle velocity + marker velocity relative to the camera, low-passed and clamped."""
+        if not self.p.visual_platform_ff:
+            return
+        rel = self.bb.get('marker_vel_cam')
+        vel = self.bb.get('vel_current')
+        vn, ve = VL.platform_velocity_ned(rel[0], rel[1], vel[0], vel[1], self.bb.get('heading_current'))
+        speed = math.hypot(vn, ve)
+        if speed > self.p.visual_ff_max_speed:
+            vn, ve = vn * self.p.visual_ff_max_speed / speed, ve * self.p.visual_ff_max_speed / speed
+        a = self.p.visual_ff_alpha
+        self._ff = ((1.0 - a) * self._ff[0] + a * vn, (1.0 - a) * self._ff[1] + a * ve)
+
+    def _hold_velocity(self, v_north, v_east, v_down=0.0):
+        self.bb.set(modo_control=MODO_VELOCIDAD, vel_target=[v_north, v_east, v_down], control_heading=False,
+                    is_hovering=False, setpoint_enabled=True)
+
+    def _marker_gone(self, land_reason, why):
+        """The marker was not found, or stayed lost. Default: land here. 'retry': climb and look again; once the retries are
+        used up it hovers instead of landing, because a platform that is not under the vehicle may be open water."""
+        if self.p.visual_lost_action != 'retry':
+            return self._land_here(land_reason)
+        if self._retries >= self.p.visual_retry_max:
+            self._warn(f"Visual landing: {why}; {self._retries} retries used, hovering instead of landing blind "
+                       f"(stop the mission to take over)")
+            self._phase = self.GIVE_UP
+            return Status.RUNNING
+        self._retries += 1
+        self._lost_since = None
+        self._warn(f"Visual landing: {why}; climbing to {self.p.visual_retry_height:.0f} m to look again "
+                   f"({self._retries}/{self.p.visual_retry_max})")
+        self._phase = self.CLIMB
+        return Status.RUNNING
+
+    def _climb(self, now):
+        if -self.bb.get('pos_current')[2] >= self.p.visual_retry_height - 0.3:
+            self._info("Visual landing: back at the search height, looking for the marker")
+            self._hold = list(self.bb.get('pos_current'))          # search from here, not from the last waypoint
+            self._phase, self._t0 = self.SEARCH, now
+            return Status.RUNNING
+        self._hold_velocity(*self._ff_xy(), -self.p.visual_retry_climb_speed)
+        return Status.RUNNING
+
+    def _give_up(self):
+        if not self.bb.get('start_requested'):                     # the operator stopped the mission: same end as a hover
+            self.bb.current_index = 0
+            self.bb.set(phase='hover')
+            return Status.SUCCESS
+        self._hold_velocity(*self._ff_xy())
         return Status.RUNNING
 
     # --- the gimbal of the visual landing -------------------------------------------------------
@@ -777,7 +875,8 @@ class ActionRetornoEmergencia(_Node):
     """OFFBOARD was lost: keep commanding the home hold point (like the FSM EMERGENCY state)."""
 
     def update(self):
-        self.bb.set(modo_control=MODO_POSICION, pos_target=[0.0, 0.0, -self.p.landing_height],
+        hx, hy = self.bb.get('home_pos')
+        self.bb.set(modo_control=MODO_POSICION, pos_target=[hx, hy, -self.p.landing_height],
                     vel_xy_limit=self.p.cruise_vel_xy, control_heading=False, is_hovering=False,
                     setpoint_enabled=True)
         return Status.RUNNING

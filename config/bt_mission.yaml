@@ -52,6 +52,20 @@
     visual_marker_timeout: 3.0  # [s] una pose del marcador más vieja que esto cuenta como perdida
     visual_search_time: 10.0    # [s] en hover sobre el último waypoint esperando ver el marcador; luego aterriza ahí
     visual_lost_timeout: 15.0   # [s] marcador perdido durante el descenso: hover y espera; luego aterriza ahí
+    # --- marcador sobre una plataforma EN MOVIMIENTO (un barco). Ambos apagados: con marcador fijo todo queda como antes ---
+    # Feedforward: velocidad de la plataforma = velocidad del dron + velocidad del marcador vista por la cámara
+    # (aruco_estimated/velocity). Sin él, el P puro se queda v/visual_xy_kp detrás y a baja altura pierde el marcador.
+    visual_platform_ff: false
+    visual_ff_alpha: 0.2        # [-] filtro paso bajo por tick de esa velocidad (1 = sin filtro)
+    visual_ff_max_speed: 3.0    # [m/s] tope del feedforward
+    visual_blind_height: 1.2    # [m] AGL: con feedforward, por debajo de esto perder el marcador (sale del campo de visión
+                                # cerca de la cubierta) no detiene el descenso: baja acompañando a la plataforma hasta aterrizar
+    # Marcador no encontrado / perdido del todo: 'land' aterriza ahí (antes); 'retry' sube a visual_retry_height, busca de nuevo
+    # (hasta visual_retry_max veces) y, si se agotan, se queda en hover SIN aterrizar (debajo puede haber agua).
+    visual_lost_action: land
+    visual_retry_max: 3
+    visual_retry_height: 8.0    # [m] AGL a la que sube para ver más cubierta
+    visual_retry_climb_speed: 1.0   # [m/s]
     # --- gimbal (aterrizaje visual): lo deja mirando abajo y con el yaw del dron; sus ángulos son del MUNDO, no del cuerpo ---
     gimbal_timeout: 2.0         # [s] sin gimbal_device_attitude_status se considera que no hay gimbal (se asume cámara fija)
     gimbal_pitch_tol_deg: 5.0   # [deg] margen respecto a -90 (mirando abajo)
@@ -68,6 +82,10 @@
     takeoff_tolerance: 0.5      # [m]
     landing_height: 5.0         # [m] punto de espera sobre home antes de aterrizar
     landing_radius: 0.5         # [m]
+    # true: el home (despegue, GO_HOME, emergencia) es el punto (N,E) desde donde despega el dron, no el origen (0,0) del EKF.
+    # Necesario si se despega desde un barco que ya se ha movido. Solo fija el home al despegar: si el barco se mueve
+    # DURANTE el vuelo, GO_HOME sigue volviendo al punto de despegue en el suelo/agua, no al barco.
+    home_at_launch: false
     engage_tick: 10             # tick del despegue en el que se pide OFFBOARD
     arm_tick: 11                # tick del despegue en el que se arma
 

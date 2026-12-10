@@ -23,7 +23,7 @@ from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy, qos_profile_sensor_data
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, Vector3Stamped
 from std_msgs.msg import Bool, Float32MultiArray, String
 from std_srvs.srv import SetBool
 from px4_msgs.msg import (
@@ -105,6 +105,8 @@ class OffboardMissionBT(Node):
         # Downward camera (aruco_pose_estimator), only used by the VISUAL_LANDING finish action
         self.create_subscription(PoseStamped, f'{self.ns}/aruco_estimated/pose', self.on_marker_pose, 10)
         self.create_subscription(Bool, f'{self.ns}/aruco_estimated/detected', self.on_marker_detected, 10)
+        # Marker velocity relative to the camera: with visual_platform_ff it gives the velocity of a moving platform
+        self.create_subscription(Vector3Stamped, f'{self.ns}/aruco_estimated/velocity', self.on_marker_velocity, 10)
         self._marker_detected, self._marker_pose_rx = False, -math.inf
         self.create_timer(1.0, self.check_camera)
         # Gimbal: PX4 only exports the device attitude. It tells whether the gimbal exists and whether it is moving.
@@ -256,6 +258,9 @@ class OffboardMissionBT(Node):
         self.bb.set(marker_err=list(VL.marker_error_from_camera(p.x, p.y)),
                     marker_yaw_err=VL.marker_heading_error(o.x, o.y, o.z, o.w))
         self._marker_pose_rx = time.monotonic()
+
+    def on_marker_velocity(self, msg) -> None:
+        self.bb.set(marker_vel_cam=[msg.vector.x, msg.vector.y, msg.vector.z])
 
     def on_gimbal_attitude(self, msg) -> None:
         pitch, yaw = GB.attitude(msg.q, msg.device_flags,

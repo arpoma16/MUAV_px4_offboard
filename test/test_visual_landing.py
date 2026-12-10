@@ -3,7 +3,27 @@ import math
 import pytest
 
 from muav_px4_offboard.core.visual_landing import (
-    VisualLandingParams, body_to_ned, descent_command, marker_error_from_camera, marker_heading_error)
+    VisualLandingParams, body_to_ned, descent_command, marker_error_from_camera, marker_heading_error,
+    platform_velocity_ned)
+
+
+def test_platform_velocity_is_the_vehicle_velocity_plus_the_marker_velocity_seen_by_the_camera():
+    # vehicle still, the marker drifts to the top of the image (y < 0) = ahead of a north-facing vehicle: platform goes north
+    assert platform_velocity_ned(0.0, -1.0, 0.0, 0.0, 0.0) == pytest.approx((1.0, 0.0))
+    # the vehicle already follows it at 0.5 m/s north and the marker still gains 0.5: the platform does 1.0
+    assert platform_velocity_ned(0.0, -0.5, 0.5, 0.0, 0.0) == pytest.approx((1.0, 0.0))
+    # a marker that does not move in the image means the vehicle keeps pace: the platform has the vehicle's velocity
+    assert platform_velocity_ned(0.0, 0.0, 0.7, -0.2, 1.0) == pytest.approx((0.7, -0.2))
+    # facing east, "ahead in the image" is east
+    assert platform_velocity_ned(0.0, -1.0, 0.0, 0.0, math.pi / 2) == pytest.approx((0.0, 1.0))
+
+
+def test_the_platform_velocity_is_added_after_the_clamp_of_the_p_term():
+    p = VisualLandingParams(xy_kp=1.0, max_xy_speed=1.0)
+    cmd = descent_command(5.0, 0.0, 0.0, 0.0, 5.0, p, platform_vel=(2.0, -0.5))
+    assert cmd.vel_ned[0] == pytest.approx(3.0)                                        # 1.0 clamped + 2.0 feedforward
+    assert cmd.vel_ned[1] == pytest.approx(-0.5)
+    assert descent_command(0.0, 0.0, 0.0, 0.0, 5.0, p).vel_ned[:2] == pytest.approx((0.0, 0.0))   # none by default
 
 
 def test_camera_frame_to_body_error():

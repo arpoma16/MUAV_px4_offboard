@@ -523,6 +523,93 @@ def test_visual_landing_hovers_if_the_marker_is_lost_and_lands_after_the_timeout
     assert rig.cmd.calls[-1] == 'land'
 
 
+# --- visual landing on a moving platform: velocity feedforward and the retry of a lost marker --------------------------
+def moving_marker_rig(**params):
+    rig = Rig(finish_action=FinishAction.VISUAL_LANDING, **params)
+    rig.bb.set(camera_available=True)
+    fly_the_waypoints(rig)
+    # centered marker that gains 0.5 m/s ahead of the camera while the vehicle already goes 0.5 m/s north: platform = 1.0 north
+    rig.bb.set(marker_seen=True, marker_err=[0.0, 0.0], marker_yaw_err=0.0, heading_current=0.0,
+               marker_vel_cam=[0.0, -0.5, 0.0], vel_current=[0.5, 0.0])
+    return rig
+
+
+def test_visual_landing_follows_the_platform_velocity_only_when_asked():
+    rig = moving_marker_rig(visual_platform_ff=True, visual_ff_alpha=1.0)
+    rig.tick(3)
+    assert rig.bb.get('vel_target')[:2] == pytest.approx([1.0, 0.0])
+    rig = moving_marker_rig()                                               # default: off, a static marker behaves as before
+    rig.tick(3)
+    assert rig.bb.get('vel_target')[:2] == pytest.approx([0.0, 0.0])
+
+
+def test_visual_landing_feedforward_is_low_passed_and_clamped():
+    rig = moving_marker_rig(visual_platform_ff=True, visual_ff_alpha=0.5, visual_ff_max_speed=0.8)
+    rig.tick(2)                                                             # the first tick only leaves the search phase
+    assert 0.0 < rig.bb.get('vel_target')[0] < 0.8                          # filtered: not the 0.8 at once
+    rig.tick(30)
+    assert rig.bb.get('vel_target')[0] == pytest.approx(0.8, abs=1e-3)      # and capped (the raw value is 1.0)
+
+
+def test_visual_landing_keeps_pace_with_the_platform_while_the_marker_is_lost():
+    rig = moving_marker_rig(visual_platform_ff=True, visual_ff_alpha=1.0)
+    rig.tick(3)
+    rig.bb.set(marker_seen=False)
+    rig.tick(3)
+    assert rig.bb.get('vel_target') == pytest.approx([1.0, 0.0, 0.0])       # last platform velocity, not a hover on the spot
+
+
+def test_home_is_the_launch_point_only_when_asked():
+    for flag, expected in ((True, [30.0, -20.0]), (False, [0.0, 0.0])):
+        rig = Rig(home_at_launch=flag)
+        rig.teleport([30.0, -20.0, 0.0])                                    # the boat has sailed away from the EKF origin
+        rig.bb.set(start_requested=True)
+        rig.tick(25)
+        assert rig.bb.get('home_pos') == expected
+        assert rig.bb.get('pos_target')[:2] == expected                     # the takeoff goes up over it
+
+
+def test_close_to_the_deck_a_lost_marker_does_not_stop_the_descent_when_following_the_platform():
+    rig = moving_marker_rig(visual_platform_ff=True, visual_ff_alpha=1.0, visual_lost_timeout=100.0)
+    rig.tick(3)
+    rig.teleport([10.0, 10.0, -1.0])                                        # 1 m AGL, below visual_blind_height
+    rig.bb.set(marker_seen=False)
+    rig.tick(3)
+    assert rig.bb.get('vel_target') == pytest.approx([1.0, 0.0, 0.5])       # keeps the platform velocity and goes down
+    assert 'land' not in rig.cmd.calls
+    rig.teleport([10.0, 10.0, -0.5])                                        # below visual_land_height
+    rig.tick(3)
+    assert rig.cmd.calls[-1] == 'land'
+
+
+def test_a_lost_marker_climbs_and_searches_again_when_retry_is_on_and_never_lands_blind():
+    rig = moving_marker_rig(visual_lost_action='retry', visual_lost_timeout=2.0, visual_retry_max=2,
+                            visual_retry_height=15.0, visual_search_time=2.0)
+    rig.tick(3)
+    rig.bb.set(marker_seen=False)
+    rig.tick(25)                                                            # lost past 2 s -> climb
+    assert 'land' not in rig.cmd.calls
+    assert rig.bb.get('vel_target')[2] < 0.0                                # up (NED)
+    rig.teleport([10.0, 10.0, -15.0])                                       # at the retry height
+    rig.tick(5)
+    assert rig.bb.get('modo_control') == MODO_POSICION                      # searching again, holding the height it reached
+    assert rig.bb.get('pos_target')[2] == pytest.approx(-15.0)
+    rig.tick(30)                                                            # not found in 2 s -> second retry
+    rig.teleport([10.0, 10.0, -15.0])
+    rig.tick(60)                                                            # ... and the retries run out
+    rig.tick(60)
+    assert 'land' not in rig.cmd.calls                                      # it hovers instead of landing on whatever is below
+    assert rig.bb.get('modo_control') == MODO_VELOCIDAD
+
+
+def test_a_lost_marker_still_lands_by_default():
+    rig = moving_marker_rig(visual_lost_timeout=2.0)
+    rig.tick(3)
+    rig.bb.set(marker_seen=False)
+    rig.tick(30)
+    assert rig.cmd.calls[-1] == 'land'
+
+
 # --- visual landing with a gimbal: its angles are in the world frame, so it has to face where the vehicle faces -------
 def gimbal_rig(heading=0.5, aligned=False, **params):
     rig = Rig(finish_action=FinishAction.VISUAL_LANDING, **params)

@@ -54,13 +54,32 @@ def _clamp(value: float, limit: float) -> float:
     return max(-limit, min(limit, value))
 
 
+def platform_velocity_ned(rel_cam_x: float, rel_cam_y: float, vel_north: float, vel_east: float, heading: float):
+    """Ground velocity (north, east) of the platform that carries the marker, m/s.
+
+    ``rel_cam_*`` is the velocity of the marker relative to the camera, in the camera optical frame (the Kalman velocity of
+    aruco_pose_estimator; same axes as the position: X image-right, Y image-down). Seen from the vehicle, the marker moves at
+    (platform - vehicle), so the platform is the vehicle velocity plus that relative velocity rotated to NED.
+    """
+    rel_forward, rel_right = marker_error_from_camera(rel_cam_x, rel_cam_y)
+    rel_north, rel_east = body_to_ned(rel_forward, rel_right, heading)
+    return vel_north + rel_north, vel_east + rel_east
+
+
 def descent_command(err_forward: float, err_right: float, heading_err: float, heading: float, agl: float,
-                    p: VisualLandingParams = None) -> VisualLandingCommand:
-    """Velocity that centers the vehicle over the marker while it descends, and whether to land now."""
+                    p: VisualLandingParams = None, platform_vel=(0.0, 0.0)) -> VisualLandingCommand:
+    """Velocity that centers the vehicle over the marker while it descends, and whether to land now.
+
+    ``platform_vel`` (north, east) is added to the P term as a feedforward: a P-only law on a platform that moves at ``v``
+    settles ``v / xy_kp`` behind it. The clamp ``max_xy_speed`` applies to the P term only, so the vehicle can keep up with
+    a platform faster than that.
+    """
     p = p or VisualLandingParams()
     v_forward = _clamp(p.xy_kp * err_forward, p.max_xy_speed)
     v_right = _clamp(p.xy_kp * err_right, p.max_xy_speed)
     v_north, v_east = body_to_ned(v_forward, v_right, heading)
+    v_north += platform_vel[0]
+    v_east += platform_vel[1]
     lead = _clamp(p.yaw_kp * heading_err, p.max_yaw_lead)
     yaw = (heading + lead + math.pi) % (2.0 * math.pi) - math.pi
     land_now = agl <= p.land_height and math.hypot(err_forward, err_right) <= p.centered_tolerance

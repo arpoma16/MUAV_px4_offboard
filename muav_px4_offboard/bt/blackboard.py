@@ -54,6 +54,7 @@ class MissionBlackboard:
             'robot_speed': 0.0,                     # scalar speed (m/s)
             # --- vehicle state (written by PX4 callbacks) ---
             'pos_current': [0.0, 0.0, 0.0],
+            'home_pos': [0.0, 0.0],                 # [N, E] of home: the EKF origin, or the launch point with home_at_launch
             'vel_current': [0.0, 0.0],              # [Vn, Ve] horizontal velocity (m/s)
             'heading_current': 0.0,
             'offboard_active': False,               # nav_state == OFFBOARD
@@ -79,6 +80,7 @@ class MissionBlackboard:
             'marker_seen': False,                   # detected and its pose is fresh
             'marker_err': [0.0, 0.0],               # [forward, right] error of the marker in the body frame (m)
             'marker_yaw_err': 0.0,                  # vehicle-to-marker heading error (rad)
+            'marker_vel_cam': [0.0, 0.0, 0.0],      # velocity of the marker relative to the camera, optical frame (m/s)
             # --- gimbal (gimbal_device_attitude_status; angles in the WORLD frame, see core/gimbal.py) ---
             'gimbal_present': False,                # the gimbal reported its attitude recently
             'gimbal_pitch': 0.0,                    # deg, against the horizon (-90 = straight down)
