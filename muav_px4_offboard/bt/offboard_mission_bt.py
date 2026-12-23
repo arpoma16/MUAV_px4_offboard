@@ -27,7 +27,7 @@ from geometry_msgs.msg import PoseStamped, Vector3Stamped
 from std_msgs.msg import Bool, Float32MultiArray, String
 from std_srvs.srv import SetBool
 from px4_msgs.msg import (
-    GimbalDeviceAttitudeStatus, SensorGnss, VehicleCommand, VehicleCommandAck, VehicleGnss, VehicleLocalPosition, VehicleStatus)
+    GimbalDeviceAttitudeStatus, VehicleCommand, VehicleCommandAck, VehicleLocalPosition, VehicleStatus)
 from muav_gcs_interfaces.msg import OffboardCommand as OffboardCommandMsg, OffboardCommandAck
 from muav_gcs_interfaces.srv import OffboardCommand, LoadMission
 
@@ -36,6 +36,7 @@ from muav_px4_offboard.bt import commands as C
 from muav_px4_offboard.bt.bt_nodes import BTParams
 from muav_px4_offboard.bt.manual_commands import ManualCommands
 from muav_px4_offboard.bt.bt_tree import build_mission_tree
+from muav_px4_offboard.core.coordinate_transform import local_origin
 from muav_px4_offboard.core.mission import Mission, MissionError, YawMode, mission_from_request
 from muav_px4_offboard.core import gimbal as GB
 from muav_px4_offboard.core import visual_landing as VL
@@ -91,7 +92,6 @@ class OffboardMissionBT(Node):
         self.create_subscription(
             VehicleCommandAck, fmu_out_topic(self.ns, 'vehicle_command_ack', VehicleCommandAck),
             self.on_command_ack, qos_profile)
-        self.create_subscription(VehicleGnss, f'{self.ns}/fmu/out/vehicle_gnss', self.on_gnss, qos_profile)
         self.create_subscription(
             Float32MultiArray, f'{self.ns}/bt/obstacle_metrics', self.on_obstacle_metrics, qos_profile_sensor_data)
         self.create_subscription(
@@ -131,7 +131,7 @@ class OffboardMissionBT(Node):
         self.create_service(LoadMission, f'{self.ns}/offboard/mission_load', self.handle_load_mission)
         self.create_service(SetBool, f'{self.ns}/offboard/mission/start_stop', self.handle_start_stop)
 
-        self.gps_position = SensorGnss()
+        self._local_position = None
         self._metrics_rx = None
         self._last_nav_state = None
 
@@ -210,6 +210,7 @@ class OffboardMissionBT(Node):
 
     # --- PX4 -> blackboard ----------------------------------------------------------------------
     def on_local_position(self, msg) -> None:
+        self._local_position = msg
         self.bb.set(pos_current=[msg.x, msg.y, msg.z], vel_current=[msg.vx, msg.vy], heading_current=msg.heading,
                     robot_speed=math.sqrt(msg.vx ** 2 + msg.vy ** 2 + msg.vz ** 2))
 
@@ -221,9 +222,6 @@ class OffboardMissionBT(Node):
         self._last_nav_state = msg.nav_state
         self.bb.set(offboard_active=(msg.nav_state == VehicleStatus.NAVIGATION_STATE_OFFBOARD),
                     armed=(msg.arming_state == VehicleStatus.ARMING_STATE_ARMED))
-
-    def on_gnss(self, msg) -> None:
-        self.gps_position = msg.receiver
 
     def on_command_ack(self, msg) -> None:
         self.get_logger().info(f'Cmd response: {msg.command} result: {msg.result}')
@@ -337,9 +335,8 @@ class OffboardMissionBT(Node):
 
     def handle_load_mission(self, request, response):
         self.get_logger().info('Received mission load request')
-        ref = (self.gps_position.latitude, self.gps_position.longitude, self.gps_position.altitude_msl)
         try:
-            mission, notes = mission_from_request(request.request, ref)
+            mission, notes = mission_from_request(request.request, local_origin(self._local_position))
         except MissionError as err:
             self.get_logger().error(f'Mision descartada: {err}')
             self.bb.set(mission_valid=False)

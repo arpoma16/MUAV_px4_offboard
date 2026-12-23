@@ -140,8 +140,11 @@ class Mission:
 def mission_from_request(req, ref_llh):
     """Build a Mission from a LoadMission request body (duck-typed: waypoint[], yaw, yaw_mode).
 
+    ``ref_llh`` is the origin of PX4's local frame (``local_origin``), None while PX4 has no global position.
     Returns (mission, notes) where ``notes`` are human-readable warnings; raises MissionError if rejected.
     """
+    if ref_llh is None:
+        raise MissionError('PX4 has no global position yet (xy_global), the waypoints cannot be placed')
     notes = []
     yaw_mode, valid = coerce_yaw_mode(getattr(req, 'yaw_mode', None))
     if not valid:

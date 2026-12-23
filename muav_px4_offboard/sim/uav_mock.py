@@ -31,8 +31,7 @@ from muav_gcs_interfaces.msg import GCSCommandAck
 from muav_gcs_interfaces.action import DownloadFilesByDateRange
 from enum import Enum
 from datetime import datetime, timezone
-from geographiclib.geodesic import Geodesic
-from muav_px4_offboard.core.coordinate_transform import gps_to_ned
+from muav_px4_offboard.core.coordinate_transform import gps_to_ned, ned_to_gps
 from muav_px4_offboard.core.px4_topics import fmu_out_topic
 
 # Archivos dummy creados en <media_path>/source si la carpeta esta vacia,
@@ -55,21 +54,6 @@ class UAVState(Enum):
     TAKEOFF = 1
     FLYING = 2
     LANDING = 3
-
-
-def ned_to_gps(north, east, lat_ref, lon_ref):
-    """Convierte un desplazamiento NED (metros) a lat/lon absolutas.
-
-    Inversa de gps_to_ned: dado el origen (lat_ref, lon_ref) y el offset
-    Norte/Este en metros, devuelve la posicion geografica del vehiculo.
-    """
-    geod = Geodesic.WGS84
-    dist = math.hypot(north, east)
-    if dist == 0.0:
-        return lat_ref, lon_ref
-    azimuth = math.degrees(math.atan2(east, north))  # 0=N, 90=E
-    g = geod.Direct(lat_ref, lon_ref, azimuth, dist)
-    return g['lat2'], g['lon2']
 
 
 class UAVMock(Node):

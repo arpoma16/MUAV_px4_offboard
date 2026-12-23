@@ -14,6 +14,7 @@ from px4_msgs.srv import VehicleCommand as VehicleCommandSrv
 from muav_gcs_interfaces.srv import LoadMission
 from muav_gcs_interfaces.msg import ObstacleInfo
 from enum import Enum
+from muav_px4_offboard.core.coordinate_transform import local_origin
 from muav_px4_offboard.core.mission import Mission, MissionError, mission_from_request
 from muav_px4_offboard.core.px4_topics import fmu_out_topic
 from muav_px4_offboard.core.avoidance import (
@@ -174,10 +175,9 @@ class OffboardControl(Node):
     def handle_load_mission_request(self, request, response):
         """Handle incoming mission load requests."""
         self.get_logger().info("Received mission load request")
-        ref = (self.gps_position.latitude, self.gps_position.longitude, self.gps_position.altitude_msl)
 
         try:
-            self.mission, notes = mission_from_request(request.request, ref)
+            self.mission, notes = mission_from_request(request.request, local_origin(self.vehicle_local_position))
         except MissionError as err:
             self.get_logger().error(f"Mision descartada: {err}")
             self.mission_valid = False

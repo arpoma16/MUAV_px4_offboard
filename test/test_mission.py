@@ -2,8 +2,9 @@ import math
 
 import pytest
 
+from muav_px4_offboard.core.coordinate_transform import gps_to_ned, local_origin, ned_to_gps
 from muav_px4_offboard.core.mission import (
-    DEFAULT_HEADING, MAX_WP_ALTITUDE_AGL, FinishAction, Mission, MissionError, YawMode, coerce_finish_action,
+    DEFAULT_HEADING,MAX_WP_ALTITUDE_AGL, FinishAction, Mission, MissionError, YawMode, coerce_finish_action,
     coerce_yaw_mode)
 
 REF = (43.4726, -8.1788, 100.0)
@@ -55,6 +56,41 @@ def test_from_geodetic_converts_to_ned_with_agl_altitude():
     assert m.waypoints[0][0] == pytest.approx(111.2, abs=1.0)
     assert m.waypoints[0][1] == pytest.approx(0.0, abs=0.5)
     assert m.waypoints[0][2] == pytest.approx(-10.0)
+
+
+def test_waypoints_use_the_spherical_projection_of_px4():
+    # 0.027 deg along the meridian on PX4's sphere (R = 6371 km). On the WGS84 ellipsoid it is 3.3 m less.
+    m = Mission.from_geodetic([(REF[0] + 0.027, REF[1], 10.0)], REF)
+    assert m.waypoints[0][0] == pytest.approx(math.radians(0.027) * 6371000.0, abs=0.01)
+
+
+def test_ned_to_gps_is_the_inverse_of_gps_to_ned():
+    lat, lon = ned_to_gps(-2900.0, 1300.0, REF[0], REF[1])
+    assert gps_to_ned(lat, lon, 5.0, *REF) == pytest.approx((-2900.0, 1300.0, -5.0), abs=0.001)
+
+
+class _LocalPosition:
+    """VehicleLocalPosition of a vehicle that is 50 m north of the origin of its local frame."""
+
+    x, y, z = 50.0, 0.0, -5.0
+    ref_lat, ref_lon, ref_alt = REF
+
+    def __init__(self, xy_global=True):
+        self.xy_global = xy_global
+
+
+def test_waypoints_are_relative_to_the_px4_origin_wherever_the_vehicle_is():
+    from muav_px4_offboard.core.mission import mission_from_request
+    req = _Req([_Wp(REF[0], REF[1], 10.0)])
+    mission, _ = mission_from_request(req, local_origin(_LocalPosition()))
+    assert mission.waypoints[0] == pytest.approx([0.0, 0.0, -10.0], abs=0.001)
+
+
+@pytest.mark.parametrize('local_position', [None, _LocalPosition(xy_global=False)])
+def test_a_mission_is_rejected_while_px4_has_no_global_origin(local_position):
+    from muav_px4_offboard.core.mission import mission_from_request
+    with pytest.raises(MissionError, match='global position'):
+        mission_from_request(_Req([_Wp(REF[0], REF[1], 10.0)]), local_origin(local_position))
 
 
 def test_from_geodetic_rejects_altitudes_out_of_range():
