@@ -1,20 +1,20 @@
 # Comandos de la GCS: pausar, reanudar y mover
 
-Servicio `<ns>/offboard/gcs_command` (`muav_gcs_interfaces/srv/GCSCommand`). La respuesta es inmediata; el avance y el
-final de un movimiento llegan por el topic `<ns>/offboard/out/gcs_command_ack` (`GCSCommandAck`).
+Servicio `<ns>/offboard/command` (`muav_gcs_interfaces/srv/OffboardCommand`). La respuesta es inmediata; el avance y el
+final de un movimiento llegan por el topic `<ns>/offboard/out/command_ack` (`OffboardCommandAck`).
 
 | Comando | ID | Parámetros |
 |---|---|---|
-| `GCS_CMD_PAUSE_MISSION` | 32 | |
-| `GCS_CMD_RESUME_MISSION` | 33 | |
-| `GCS_CMD_MOVE_RELATIVE` | 34 | `param1` adelante [m], `param2` derecha [m], `param3` abajo [m] (negativo = arriba), `param4` velocidad [m/s] (0 = por defecto) |
-| `GCS_CMD_CANCEL_MOVE` | 35 | |
+| `OFFBOARD_CMD_PAUSE_MISSION` | 32 | |
+| `OFFBOARD_CMD_RESUME_MISSION` | 33 | |
+| `OFFBOARD_CMD_MOVE_RELATIVE` | 34 | `param1` adelante [m], `param2` derecha [m], `param3` abajo [m] (negativo = arriba), `param4` velocidad [m/s] (0 = por defecto) |
+| `OFFBOARD_CMD_CANCEL_MOVE` | 35 | |
 
 ```bash
-ros2 service call /uav_1/offboard/gcs_command muav_gcs_interfaces/srv/GCSCommand "{request: {command: 32}}"      # pausar
-ros2 service call /uav_1/offboard/gcs_command muav_gcs_interfaces/srv/GCSCommand "{request: {command: 34, param1: 3.0, param2: 0.0, param3: 0.0}}"   # 3 m adelante
-ros2 service call /uav_1/offboard/gcs_command muav_gcs_interfaces/srv/GCSCommand "{request: {command: 33}}"      # reanudar
-ros2 topic echo /uav_1/offboard/out/gcs_command_ack
+ros2 service call /uav_1/offboard/command muav_gcs_interfaces/srv/OffboardCommand "{request: {command: 32}}"      # pausar
+ros2 service call /uav_1/offboard/command muav_gcs_interfaces/srv/OffboardCommand "{request: {command: 34, param1: 3.0, param2: 0.0, param3: 0.0}}"   # 3 m adelante
+ros2 service call /uav_1/offboard/command muav_gcs_interfaces/srv/OffboardCommand "{request: {command: 33}}"      # reanudar
+ros2 topic echo /uav_1/offboard/out/command_ack
 ```
 
 ## Cuándo se acepta cada comando

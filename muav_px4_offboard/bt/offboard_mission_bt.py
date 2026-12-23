@@ -28,8 +28,8 @@ from std_msgs.msg import Bool, Float32MultiArray, String
 from std_srvs.srv import SetBool
 from px4_msgs.msg import (
     GimbalDeviceAttitudeStatus, SensorGnss, VehicleCommand, VehicleCommandAck, VehicleGnss, VehicleLocalPosition, VehicleStatus)
-from muav_gcs_interfaces.msg import GCSCommand as GCSCommandMsg, GCSCommandAck
-from muav_gcs_interfaces.srv import GCSCommand, LoadMission
+from muav_gcs_interfaces.msg import OffboardCommand as OffboardCommandMsg, OffboardCommandAck
+from muav_gcs_interfaces.srv import OffboardCommand, LoadMission
 
 from muav_px4_offboard.bt.blackboard import BlackboardMirror, MissionBlackboard
 from muav_px4_offboard.bt import commands as C
@@ -119,13 +119,13 @@ class OffboardMissionBT(Node):
             yaw_tol_deg=self.params.gimbal_yaw_tol_deg)
 
         # GCS -> UAV commands: pause / resume / relative move / cancel. The reply is immediate; the progress and the end of
-        # a move come on <ns>/offboard/out/gcs_command_ack (as with the PX4 vehicle commands)
+        # a move come on <ns>/offboard/out/command_ack (as with the PX4 vehicle commands)
         self.manual = ManualCommands(self.bb, self.params)
         self._check_command_ids()
-        self.gcs_ack_publisher = self.create_publisher(
-            GCSCommandAck, f'{self.ns}/offboard/out/gcs_command_ack', QoSProfile(
+        self.command_ack_publisher = self.create_publisher(
+            OffboardCommandAck, f'{self.ns}/offboard/out/command_ack', QoSProfile(
                 reliability=ReliabilityPolicy.RELIABLE, history=HistoryPolicy.KEEP_LAST, depth=10))
-        self.create_service(GCSCommand, f'{self.ns}/offboard/gcs_command', self.handle_gcs_command)
+        self.create_service(OffboardCommand, f'{self.ns}/offboard/command', self.handle_offboard_command)
         self.create_timer(1.0, self.publish_move_progress)
 
         self.create_service(LoadMission, f'{self.ns}/offboard/mission_load', self.handle_load_mission)
@@ -181,7 +181,7 @@ class OffboardMissionBT(Node):
         now = time.monotonic()
         self.bb.set(perception_fresh=self._metrics_rx is not None and now - self._metrics_rx <= self.metrics_timeout)
         for event in self.bb.pop_events():          # results of GCS commands that finished while the tree was running
-            self.publish_gcs_ack(event['command'], event['result'], event['reason'], event['param2'])
+            self.publish_command_ack(event['command'], event['result'], event['reason'], event['param2'])
         self.bb.set(gimbal_present=(now - self._gimbal_rx) <= self.params.gimbal_timeout)
         self.bb.set(last_tick=now, plan_valid=(now - self._plan_rx) <= self.plan_timeout,
                     marker_seen=self._marker_detected and (now - self._marker_pose_rx) <= self.params.visual_marker_timeout)
@@ -286,30 +286,30 @@ class OffboardMissionBT(Node):
     @staticmethod
     def _check_command_ids() -> None:
         """The pure logic has its own copy of the ids (so it can be tested without the interfaces): they must match."""
-        pairs = [(C.CMD_PAUSE_MISSION, GCSCommandMsg.GCS_CMD_PAUSE_MISSION), (C.CMD_RESUME_MISSION, GCSCommandMsg.GCS_CMD_RESUME_MISSION),
-                 (C.CMD_MOVE_RELATIVE, GCSCommandMsg.GCS_CMD_MOVE_RELATIVE), (C.CMD_CANCEL_MOVE, GCSCommandMsg.GCS_CMD_CANCEL_MOVE),
-                 (C.RESULT_IN_PROGRESS, GCSCommandAck.GCS_CMD_RESULT_IN_PROGRESS), (C.RESULT_CANCELLED, GCSCommandAck.GCS_CMD_RESULT_CANCELLED),
-                 (C.REASON_TIMEOUT, GCSCommandAck.GCS_CMD_REASON_TIMEOUT), (C.REASON_OBSTACLE, GCSCommandAck.GCS_CMD_REASON_OBSTACLE)]
+        pairs = [(C.CMD_PAUSE_MISSION, OffboardCommandMsg.OFFBOARD_CMD_PAUSE_MISSION), (C.CMD_RESUME_MISSION, OffboardCommandMsg.OFFBOARD_CMD_RESUME_MISSION),
+                 (C.CMD_MOVE_RELATIVE, OffboardCommandMsg.OFFBOARD_CMD_MOVE_RELATIVE), (C.CMD_CANCEL_MOVE, OffboardCommandMsg.OFFBOARD_CMD_CANCEL_MOVE),
+                 (C.RESULT_IN_PROGRESS, OffboardCommandAck.OFFBOARD_CMD_RESULT_IN_PROGRESS), (C.RESULT_CANCELLED, OffboardCommandAck.OFFBOARD_CMD_RESULT_CANCELLED),
+                 (C.REASON_TIMEOUT, OffboardCommandAck.OFFBOARD_CMD_REASON_TIMEOUT), (C.REASON_OBSTACLE, OffboardCommandAck.OFFBOARD_CMD_REASON_OBSTACLE)]
         mismatch = [(mine, theirs) for mine, theirs in pairs if mine != theirs]
         if mismatch:
-            raise RuntimeError(f'bt/commands.py and the GCSCommand messages disagree: {mismatch}')
+            raise RuntimeError(f'bt/commands.py and the OffboardCommand messages disagree: {mismatch}')
 
-    def _ack(self, command, result, reason=0, param2=0) -> GCSCommandAck:
-        msg = GCSCommandAck()
+    def _ack(self, command, result, reason=0, param2=0) -> OffboardCommandAck:
+        msg = OffboardCommandAck()
         msg.timestamp = int(self.get_clock().now().nanoseconds // 1000)
         msg.command, msg.result = int(command), int(result)
         msg.result_param1, msg.result_param2 = int(reason), int(param2)
         return msg
 
-    def publish_gcs_ack(self, command, result, reason=0, param2=0) -> None:
-        self.gcs_ack_publisher.publish(self._ack(command, result, reason, param2))
+    def publish_command_ack(self, command, result, reason=0, param2=0) -> None:
+        self.command_ack_publisher.publish(self._ack(command, result, reason, param2))
 
     def publish_move_progress(self) -> None:
         if self.bb.get('move_active'):
-            self.publish_gcs_ack(C.CMD_MOVE_RELATIVE, C.RESULT_IN_PROGRESS, int(self.bb.get('move_progress')),
+            self.publish_command_ack(C.CMD_MOVE_RELATIVE, C.RESULT_IN_PROGRESS, int(self.bb.get('move_progress')),
                                  int(round(self.bb.get('move_total') * 100.0)))
 
-    def handle_gcs_command(self, request, response):
+    def handle_offboard_command(self, request, response):
         cmd = request.request
         ack = self.manual.handle(cmd.command, cmd.param1, cmd.param2, cmd.param3, cmd.param4)
         self.get_logger().info(f'GCS command {cmd.command} ({cmd.param1:.1f}, {cmd.param2:.1f}, {cmd.param3:.1f}, '

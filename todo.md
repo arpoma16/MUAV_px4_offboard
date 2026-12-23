@@ -78,7 +78,7 @@ Pendiente / a tener en cuenta:
 
 ## Comandos de la GCS: pausar / reanudar / mover (docs/gcs_commands.md)
 
-Hecho: servicio `<ns>/offboard/gcs_command`, acks en `<ns>/offboard/out/gcs_command_ack`, rama `ComandoManual` del árbol.
+Hecho: servicio `<ns>/offboard/command`, acks en `<ns>/offboard/out/command_ack`, rama `ComandoManual` del árbol.
 Pendiente:
 - Recompilar `muav_gcs_interfaces` (IDs 32-35 y motivos del ack nuevos) y `muav_px4_offboard`.
 - Comprobar el trayecto exacto con el mapa del planificador local en vez de los sectores de 90°.

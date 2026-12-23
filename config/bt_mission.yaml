@@ -33,7 +33,7 @@
     retreat_vel_max: 0.6        # [m/s] tope de velocidad al alejarse del obstáculo (emergencia)
     retreat_vel_min: 0.15       # [m/s] mínimo, para asegurar que sale de la zona de emergencia
     retreat_kp: 0.5             # [1/s] velocidad por cada metro que falta para liberar la emergencia
-    # --- comandos de la GCS: pausar / reanudar / mover relativo (servicio <ns>/offboard/gcs_command) ---
+    # --- comandos de la GCS: pausar / reanudar / mover relativo (servicio <ns>/offboard/command) ---
     move_default_speed: 2.0     # [m/s] velocidad del movimiento si el comando no la da (tope: cruise_vel_xy)
     move_max_distance: 20.0     # [m] por eje en un movimiento
     move_min_distance: 0.3      # [m] un movimiento menor (o que los obstáculos acorten por debajo de esto) se rechaza
